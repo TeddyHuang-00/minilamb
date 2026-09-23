@@ -1,3 +1,5 @@
+use crate::{print::render, term::Term};
+
 /// Lambda calculus expression with explicit bound/free variable distinction
 ///
 /// This enum represents expressions in the untyped lambda calculus:
@@ -10,8 +12,9 @@
 /// # Examples
 /// ```
 /// use minilamb::{abs, app};
-/// let id = abs!(1, 1); // λ.1 (bound variable)
-/// let app_expr = app!(id.clone(), "x"); // (λ.1) x (free variable)
+/// let id = abs!(1, 1); // \x. x (bound variable)
+/// let app_expr = app!(id.clone(), "x"); // (\x. x) x (free variable)
+/// assert_eq!(app_expr.to_string(), r"(\a. a) x");
 /// ```
 #[derive(Hash, Clone, PartialEq, Eq)]
 pub enum Expr {
@@ -20,18 +23,16 @@ pub enum Expr {
     /// Named free variable
     FreeVar(String),
     /// Lambda abstraction (level, body) - λλλ.body is Abs(3, body)
-    Abs(usize, Box<Expr>),
+    Abs(usize, Box<Self>),
     /// Application (f a1 a2 ... an) where n >= 1, represents ((f a1) a2) ... an
-    App(Vec<Expr>),
+    App(Vec<Self>),
 }
 
+/// Raw De Bruijn form, e.g. `(λλ.(2 1))`, for debugging.
 impl std::fmt::Debug for Expr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BoundVar(n) => {
-                assert!(*n > 0, "Variable index must be positive");
-                write!(f, "{n}")
-            }
+            Self::BoundVar(n) => write!(f, "{n}"),
             Self::FreeVar(name) => write!(f, "{name}"),
             Self::Abs(level, body) => {
                 let lambdas = "λ".repeat(*level);
@@ -45,38 +46,14 @@ impl std::fmt::Debug for Expr {
     }
 }
 
+/// The surface syntax accepted by [`crate::parse`], with generated binder
+/// names and Church numerals shown as digits. Malformed expressions (index 0,
+/// empty applications) fall back to the `Debug` form.
 impl std::fmt::Display for Expr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::BoundVar(n) => {
-                assert!(*n > 0, "Variable index must be positive");
-                write!(f, "{n}")
-            }
-            Self::FreeVar(name) => write!(f, "{name}"),
-            Self::Abs(level, body) => {
-                let lambdas = "λ".repeat(*level);
-                write!(f, "{lambdas}.{body}")
-            }
-            Self::App(exprs) => {
-                // Handle precedence: abstraction extends to the right
-                // Add parentheses around function if it's an abstraction
-                // Add parentheses around arguments if they're applications (to preserve
-                // right-associativity)
-                let formatted_exprs: Vec<String> = exprs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, expr)| {
-                        match expr {
-                            Self::Abs(..) if i < exprs.len() - 1 => format!("({expr})"),
-                            // Parenthesize abstractions when not the last argument
-                            Self::App(..) if i > 0 => format!("({expr})"),
-                            // Parenthesize applications when not the first argument
-                            _ => expr.to_string(),
-                        }
-                    })
-                    .collect();
-                write!(f, "{}", formatted_exprs.join(" "))
-            }
+        match Term::from_expr(self) {
+            Ok(term) => f.write_str(&render(&term)),
+            Err(_) => write!(f, "{self:?}"),
         }
     }
 }
@@ -162,11 +139,13 @@ mod tests {
 
     #[test]
     fn test_var_display() {
+        // unbound indices are shown with the same names `simplify` assigns
         let expr = BoundVar(1);
-        assert_eq!(expr.to_string(), "1");
+        assert_eq!(expr.to_string(), "a");
 
         let expr = BoundVar(2);
-        assert_eq!(expr.to_string(), "2");
+        assert_eq!(expr.to_string(), "b");
+        assert_eq!(format!("{expr:?}"), "2");
 
         let expr = FreeVar("x".into());
         assert_eq!(expr.to_string(), "x");
@@ -175,22 +154,26 @@ mod tests {
     #[test]
     fn test_abs_display() {
         let expr = abs!(1, 1);
-        assert_eq!(expr.to_string(), "λ.1");
+        assert_eq!(expr.to_string(), r"\a. a");
 
+        // index 2 under one binder is free; it is named after its position
         let expr = abs!(1, 2);
-        assert_eq!(expr.to_string(), "λ.2");
+        assert_eq!(expr.to_string(), r"\b. a");
 
         let expr = abs!(1, "x");
-        assert_eq!(expr.to_string(), "λ.x");
+        assert_eq!(expr.to_string(), r"\a. x");
+
+        let expr = abs!(2, app!(2, 1));
+        assert_eq!(expr.to_string(), "1");
     }
 
     #[test]
     fn test_app_display() {
-        let expr = app!(abs!(1, 1), 2);
-        assert_eq!(expr.to_string(), "(λ.1) 2");
+        let expr = app!(abs!(1, 1), "y");
+        assert_eq!(expr.to_string(), r"(\a. a) y");
 
         let expr = app!(3, 4);
-        assert_eq!(expr.to_string(), "3 4");
+        assert_eq!(expr.to_string(), "c d");
 
         let expr = app!("f", "x");
         assert_eq!(expr.to_string(), "f x");
@@ -198,39 +181,42 @@ mod tests {
 
     #[test]
     fn test_nested_expr_display() {
-        let expr = app!(app!(1, 2), abs!(1, 3));
-        assert_eq!(expr.to_string(), "1 2 λ.3");
+        let expr = app!(app!("f", "x"), abs!(1, "y"));
+        assert_eq!(expr.to_string(), r"f x (\a. y)");
 
-        let nested_expr = app!(abs!(1, app!(1, 2)), 3);
-        assert_eq!(nested_expr.to_string(), "(λ.1 2) 3");
+        let nested_expr = app!(abs!(1, app!(1, "y")), "z");
+        assert_eq!(nested_expr.to_string(), r"(\a. a y) z");
     }
 
     #[test]
     fn test_multi_app_display() {
         // Test basic multi-argument application display
-        let expr = app!(1, 2, 3);
-        assert_eq!(expr.to_string(), "1 2 3");
+        let expr = app!("f", "x", "y");
+        assert_eq!(expr.to_string(), "f x y");
     }
 
     #[test]
     fn test_multi_app_with_abstraction() {
         // Test multi-argument application with abstraction as function
-        let expr = app!(abs!(1, 1), 2, 3);
-        assert_eq!(expr.to_string(), "(λ.1) 2 3");
+        let expr = app!(abs!(1, 1), "x", "y");
+        assert_eq!(expr.to_string(), r"(\a. a) x y");
     }
 
     #[test]
     fn test_multi_app_with_nested_app() {
         // Test multi-argument application with nested applications
-        let expr = app!(1, app!(2, 3), 4);
-        assert_eq!(expr.to_string(), "1 (2 3) 4");
+        let expr = app!("f", app!("g", "x"), "y");
+        assert_eq!(expr.to_string(), "f (g x) y");
     }
 
     #[test]
     fn test_multi_app_complex_nesting() {
         // Test complex nested multi-argument applications
-        let expr = app!(abs!(2, 1), app!(2, 3), 4);
-        assert_eq!(expr.to_string(), "(λλ.1) (2 3) 4");
+        let expr = app!(abs!(2, 1), app!("g", "x"), "y");
+        assert_eq!(expr.to_string(), "0 (g x) y");
+
+        let expr = app!(abs!(2, 2), app!("g", "x"), "y");
+        assert_eq!(expr.to_string(), r"(\a b. a) (g x) y");
     }
 
     #[test]

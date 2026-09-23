@@ -1,4 +1,4 @@
-use minilamb::{Expr, app, evaluate, parse, reduce_once};
+use minilamb::{Expr, abs, app, evaluate, parse, reduce_once};
 
 fn parse_(s: &str) -> Expr {
     let Ok(expr) = parse(s) else {
@@ -20,46 +20,49 @@ fn parse_and_evaluate_(s: &str) -> Expr {
 
 #[test]
 fn test_variable_capture() {
-    // `(λx.x y) z` should have two free variables: `z` and `y`
-    assert_eq!(parse_and_evaluate_("(λx.x y) z"), parse_("z y"));
-    // `(λx y.x) y` should NOT evaluate to `λy.y`
-    assert_eq!(parse_and_evaluate_("(λx y.x) y"), parse_("λx.y"));
-    // `(λx y z.x) z` should NOT evaluate to `λy z.z` or `λy z.y`
-    assert_eq!(parse_and_evaluate_("(λx y z.x) z"), parse_("λx y.z"));
-    // `λx y.x (λx.x y)` should be parsed as `λλ.2 (λ.1 2)`
-    assert_eq!(parse_("λx y.x (λx.x y)"), parse_("λλ.2 (λ.1 2)"));
+    // `(\\x.x y) z` should have two free variables: `z` and `y`
+    assert_eq!(parse_and_evaluate_("(\\x.x y) z"), parse_("z y"));
+    // `(\\x y.x) y` should NOT evaluate to `\\y.y`
+    assert_eq!(parse_and_evaluate_("(\\x y.x) y"), parse_("\\x.y"));
+    // `(\\x y z.x) z` should NOT evaluate to `\\y z.z` or `\\y z.y`
+    assert_eq!(parse_and_evaluate_("(\\x y z.x) z"), parse_("\\x y.z"));
+    // `\\x y.x (\\x.x y)` should be `\\x y. 2 (\\. 1 2)` in De Bruijn form
+    assert_eq!(
+        parse_("\\x y.x (\\x.x y)"),
+        abs!(2, app!(2, abs!(1, app!(1, 2))))
+    );
 }
 
 #[test]
 fn test_atomic_reduction() {
-    // `(λx.x) a` -> `a` (identity returns the argument)
-    assert_eq!(parse_and_evaluate_("(λx.x) a"), parse_("a"));
-    // `(λx.y) a` -> `y` (constant function returns the free variable y)
-    assert_eq!(parse_and_evaluate_("(λx.y) a"), parse_("y"));
-    // `(λx.x x) a` -> `a a`
-    assert_eq!(parse_and_evaluate_("(λx.x x) a"), parse_("a a"));
-    // `(λx.y x) a` -> `y a`
-    assert_eq!(parse_and_evaluate_("(λx.y x) a"), parse_("y a"));
-    // `(λx.λx.x) a` -> `λx.x`
+    // `(\\x.x) a` -> `a` (identity returns the argument)
+    assert_eq!(parse_and_evaluate_("(\\x.x) a"), parse_("a"));
+    // `(\\x.y) a` -> `y` (constant function returns the free variable y)
+    assert_eq!(parse_and_evaluate_("(\\x.y) a"), parse_("y"));
+    // `(\\x.x x) a` -> `a a`
+    assert_eq!(parse_and_evaluate_("(\\x.x x) a"), parse_("a a"));
+    // `(\\x.y x) a` -> `y a`
+    assert_eq!(parse_and_evaluate_("(\\x.y x) a"), parse_("y a"));
+    // `(\\x.\\x.x) a` -> `\\x.x`
     // the second `x` shadows the first
-    assert_eq!(parse_and_evaluate_("(λx.λx.x) a"), parse_("λ.1"));
-    // `(λx.(λy.y) x) a` -> `(λy.y) a` -> `a`
-    assert_eq!(parse_and_evaluate_("(λx.(λy.y) x) a"), parse_("a"));
+    assert_eq!(parse_and_evaluate_("(\\x.\\x.x) a"), parse_("\\x.x"));
+    // `(\\x.(\\y.y) x) a` -> `(\\y.y) a` -> `a`
+    assert_eq!(parse_and_evaluate_("(\\x.(\\y.y) x) a"), parse_("a"));
 }
 
 /// i: identity
 fn ski_i() -> Expr {
-    parse_("λx.x")
+    parse_("\\x.x")
 }
 
 /// k: constant / kestrel
 fn ski_k() -> Expr {
-    parse_("λx y.x")
+    parse_("\\x y.x")
 }
 
 /// s: distribution / starling
 fn ski_s() -> Expr {
-    parse_("λx y z.x z (y z)")
+    parse_("\\x y z.x z (y z)")
 }
 
 #[test]
@@ -80,17 +83,17 @@ fn test_ski_combinator() {
 
 /// b: composition / bluebird
 fn bckw_b() -> Expr {
-    parse_("λx y z.x (y z)")
+    parse_("\\x y z.x (y z)")
 }
 
 /// c: permutation / cardinal
 fn bckw_c() -> Expr {
-    parse_("λx y z.x z y")
+    parse_("\\x y z.x z y")
 }
 
 /// w: duplication / warbler
 fn bckw_w() -> Expr {
-    parse_("λx y.x y y")
+    parse_("\\x y.x y y")
 }
 
 #[test]
@@ -113,35 +116,35 @@ fn test_bckw_combinator() {
 }
 
 fn true_() -> Expr {
-    parse_("λt f.t")
+    parse_("\\t f.t")
 }
 
 fn false_() -> Expr {
-    parse_("λt f.f")
+    parse_("\\t f.f")
 }
 
 fn if_() -> Expr {
-    parse_("λc t f.c t f")
+    parse_("\\c t f.c t f")
 }
 
 fn not_() -> Expr {
     evaluate_(&app!(
-        parse_("λTRUE FALSE x.x FALSE TRUE"),
+        parse_("\\TRUE FALSE x.x FALSE TRUE"),
         true_(),
         false_()
     ))
 }
 
 fn and_() -> Expr {
-    evaluate_(&app!(parse_("λFALSE p q.p q FALSE"), false_()))
+    evaluate_(&app!(parse_("\\FALSE p q.p q FALSE"), false_()))
 }
 
 fn or_() -> Expr {
-    evaluate_(&app!(parse_("λTRUE p q.p TRUE q"), true_()))
+    evaluate_(&app!(parse_("\\TRUE p q.p TRUE q"), true_()))
 }
 
 fn xor_() -> Expr {
-    evaluate_(&app!(parse_("λNOT p q.p (NOT q) q"), not_()))
+    evaluate_(&app!(parse_("\\NOT p q.p (NOT q) q"), not_()))
 }
 
 #[test]
@@ -199,15 +202,15 @@ fn test_church_logic() {
 }
 
 fn zero() -> Expr {
-    parse_("λs z.z")
+    parse_("\\s z.z")
 }
 
 fn one() -> Expr {
-    parse_("λs z.s z")
+    parse_("\\s z.s z")
 }
 
 fn two() -> Expr {
-    parse_("λs z.s (s z)")
+    parse_("\\s z.s (s z)")
 }
 
 /// convenient function to create a numeral
@@ -216,13 +219,13 @@ fn numeral(n: usize) -> Expr {
     for _ in 0..n {
         expr = format!("s ({expr})");
     }
-    parse_(&format!("λs z.{expr}"))
+    parse_(&format!("\\s z.{expr}"))
 }
 
 /// `is_zero` Check if a numeral is zero
 fn is_zero() -> Expr {
     evaluate_(&app!(
-        parse_("λTRUE FALSE.λn.n (λx.FALSE) TRUE"),
+        parse_("\\TRUE FALSE.\\n.n (\\x.FALSE) TRUE"),
         true_(),
         false_()
     ))
@@ -230,39 +233,39 @@ fn is_zero() -> Expr {
 
 /// `succ` Add one to a numeral
 fn succ() -> Expr {
-    parse_("λn s z.s (n s z)")
+    parse_("\\n s z.s (n s z)")
 }
 
 /// `pred` Subtract one from a numeral
 fn pred() -> Expr {
-    // λn.λf.λx.n (λg.λh.h (g f)) (λu.x) (λu.u)
-    parse_("λn s z.n (λg h.h (g s)) (λu.z) (λu.u)")
+    // \\n.\\f.\\x.n (\\g.\\h.h (g f)) (\\u.x) (\\u.u)
+    parse_("\\n s z.n (\\g h.h (g s)) (\\u.z) (\\u.u)")
 }
 
 /// `add` Add two numerals
 fn add() -> Expr {
-    parse_("λm n s z.m s (n s z)")
+    parse_("\\m n s z.m s (n s z)")
 }
 
 /// `sub` Subtract two numerals
 fn sub() -> Expr {
-    evaluate_(&app!(parse_("λPRED.λm n.n PRED m"), pred()))
+    evaluate_(&app!(parse_("\\PRED.\\m n.n PRED m"), pred()))
 }
 
 /// `mul` Multiply two numerals
 fn mul() -> Expr {
-    parse_("λm n s.m (n s)")
+    parse_("\\m n s.m (n s)")
 }
 
 /// `pow` Exponentiation of two numerals
 fn pow() -> Expr {
-    parse_("λm n.n m")
+    parse_("\\m n.n m")
 }
 
 /// `leq` Less than or equal to comparison
 fn leq() -> Expr {
     evaluate_(&app!(
-        parse_("λISZERO SUB.λm n.ISZERO (SUB m n)"),
+        parse_("\\ISZERO SUB.\\m n.ISZERO (SUB m n)"),
         is_zero(),
         sub()
     ))
@@ -271,7 +274,7 @@ fn leq() -> Expr {
 /// `eq` Equality comparison
 fn eq() -> Expr {
     evaluate_(&app!(
-        parse_("λAND LEQ.λm n.AND (LEQ m n) (LEQ n m)"),
+        parse_("\\AND LEQ.\\m n.AND (LEQ m n) (LEQ n m)"),
         and_(),
         leq()
     ))
@@ -356,27 +359,27 @@ fn test_church_equality() {
 
 /// `cons` Construct a list with a head and tail
 fn cons() -> Expr {
-    parse_("λh t f.f h t")
+    parse_("\\h t f.f h t")
 }
 
 /// `nil` Empty list
 fn nil() -> Expr {
-    evaluate_(&app!(parse_("λTRUE.λe.TRUE"), true_()))
+    evaluate_(&app!(parse_("\\TRUE.\\e.TRUE"), true_()))
 }
 
 /// `is_nil` Check if a list is empty
 fn is_nil() -> Expr {
-    evaluate_(&app!(parse_("λFALSE.λl.l λh t.FALSE"), false_()))
+    evaluate_(&app!(parse_("\\FALSE.\\l.l \\h t.FALSE"), false_()))
 }
 
 /// `head` Get the head of a list
 fn head() -> Expr {
-    evaluate_(&app!(parse_("λTRUE.λl.l TRUE"), true_()))
+    evaluate_(&app!(parse_("\\TRUE.\\l.l TRUE"), true_()))
 }
 
 /// `tail` Get the tail of a list
 fn tail() -> Expr {
-    evaluate_(&app!(parse_("λFALSE.λl.l FALSE"), false_()))
+    evaluate_(&app!(parse_("\\FALSE.\\l.l FALSE"), false_()))
 }
 
 #[test]
@@ -394,7 +397,7 @@ fn test_church_lists() {
 
 /// omega: the self-replicating combinator
 fn omega() -> Expr {
-    parse_("(λx.x x)(λx.x x)")
+    parse_("(\\x.x x)(\\x.x x)")
 }
 
 #[test]
@@ -416,14 +419,14 @@ fn test_self_replicating() {
 
 /// Y combinator: fixed-point combinator
 fn y_combinator() -> Expr {
-    parse_("λf.(λx.f(x x))(λx.f(x x))")
+    parse_("\\f.(\\x.f(x x))(\\x.f(x x))")
 }
 
 #[test]
 fn test_y_combinator() {
     let factorial_basis = || {
         evaluate_(&app!(
-            parse_("λISZERO ONE MUL PRED.λg n.(ISZERO n) ONE (MUL n(g(PRED n)))"),
+            parse_("\\ISZERO ONE MUL PRED.\\g n.(ISZERO n) ONE (MUL n(g(PRED n)))"),
             is_zero(),
             one(),
             mul(),

@@ -1,18 +1,22 @@
 [package]
 name = "minilamb"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 authors = ["Nan Huang <teddyhuangnan@gmail.com>"]
-description = "A minimal lambda calculus library in Rust"
+description = "A minimal lambda calculus library and interpreter in Rust"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/TeddyHuang-00/minilamb"
-keywords = ["lambda-calculus", "functional", "wasm", "parser", "evaluator"]
-categories = ["mathematics", "parser-implementations", "wasm"]
-rust-version = "1.85"
+keywords = ["lambda-calculus", "functional", "wasm", "interpreter", "evaluator"]
+categories = ["mathematics", "command-line-utilities", "wasm"]
+rust-version = "1.88"
 
 [workspace]
 members = ["."]
+
+[[bench]]
+name = "eval"
+harness = false
 
 [dependencies]
 # Error handling (required)

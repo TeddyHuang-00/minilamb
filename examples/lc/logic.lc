@@ -1,0 +1,9 @@
+-- Booleans and combinators. A result that equals a definition is annotated
+-- with its name.
+
+and true (not false)
+xor true true
+S K K
+B (C K) I
+-- Fixed points: Y g reduces to g (Y g)
+Y (\self n. if (iszero n) done (self (pred n))) 5

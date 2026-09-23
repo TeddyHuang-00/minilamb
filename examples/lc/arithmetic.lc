@@ -1,0 +1,23 @@
+-- Church arithmetic. Run with: minilamb examples/lc/arithmetic.lc
+-- Compare: minilamb --no-jets --stats examples/lc/arithmetic.lc
+
+square = \n. mul n n
+square 12
+pow 2 20
+sub 1000 1
+div 100 7
+mod 100 7
+
+-- Recursion: a definition may refer to itself.
+fact = \n. if (iszero n) 1 (mul n (fact (pred n)))
+fact 10
+
+fib = \n.
+  if (lt n 2)
+    n
+    (add (fib (pred n)) (fib (sub n 2)))
+fib 20
+
+-- Euclid's algorithm
+gcd = \a b. if (iszero b) a (gcd b (mod a b))
+gcd 1071 462

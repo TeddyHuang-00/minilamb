@@ -1,63 +1,54 @@
-pub mod engine;
+//! A minimal lambda calculus library.
+//!
+//! - [`parse`] reads the single supported syntax: `\x y. body`, application by
+//!   juxtaposition, parentheses, and numerals as Church numerals.
+//! - [`evaluate`] reduces to normal form in normal order. Recognised Church
+//!   arithmetic (`add`, `mul`, `pred`, ...) applied to numerals is computed
+//!   natively ("jets"); [`EvalConfig::jets`] turns this off.
+//! - [`Session`] is the interpreter behind the `minilamb` binary: named
+//!   definitions, recursion by self-reference, and `:commands`.
+//! - [`reference`] keeps the original step-by-step evaluator on [`Expr`] for
+//!   tracing and as a correctness oracle.
+//!
+//! # Jets and laziness
+//!
+//! A jet fires only when the recognised combinator is applied to arguments
+//! that normalize to numerals, and the result is the same normal form plain
+//! reduction would reach. To find out whether an argument is a numeral, the
+//! evaluator normalizes it first. Normal order would never evaluate an
+//! argument that the function discards, so for a contrived term such as
+//! `add (\f x. f) omega` the jet attempt diverges where plain reduction
+//! terminates. The step limit still applies, and `jets: false` restores pure
+//! normal order.
+//!
+//! ```
+//! use minilamb::{Reply, Session, parse, evaluate};
+//!
+//! let expr = parse(r"(\x y. x) a b").unwrap();
+//! assert_eq!(evaluate(&expr, 100).unwrap().to_string(), "a");
+//!
+//! let mut session = Session::new();
+//! session.execute(r"square = \n. mul n n").unwrap();
+//! assert_eq!(session.execute("square 12").unwrap(), Reply::Output("144".into()));
+//! ```
+
+pub mod eval;
 pub mod expr;
-pub mod lexer;
+mod jets;
 pub mod parser;
+mod print;
+pub mod reference;
+pub mod session;
+mod term;
 
 use anyhow::Result;
-// Re-export main types and functions for convenient use
-pub use engine::{EvaluationError, evaluate, reduce_once, replace, shift, simplify, substitute};
+pub use eval::{EvalConfig, EvaluationError, Stats, evaluate, evaluate_with};
 pub use expr::{Expr, IntoExpr};
-pub use lexer::{Lexer, Token};
-pub use parser::{ParseError, ParseMode, Parser};
-
-// Macros are automatically exported at the crate root by #[macro_export]
-
-/// Parse a lambda calculus expression from a string.
-///
-/// This is a convenience function that automatically detects the input format
-/// (De Bruijn indices vs named variables) and parses accordingly.
-///
-/// # Arguments
-/// * `input` - The lambda calculus expression as a string
-///
-/// # Returns
-/// * `Ok(Expr)` - The parsed expression
-/// * `Err(ParseError)` - If parsing fails
-///
-/// # Errors
-/// Returns `ParseError` if the input cannot be tokenized or parsed.
-///
-/// # Examples
-/// ```
-/// use minilamb::parse;
-///
-/// // De Bruijn format (1-based indices)
-/// let expr = parse("λ.1").unwrap();
-///
-/// // Named variable format
-/// let expr = parse("λx.x").unwrap();
-///
-/// // Alternative lambda symbols
-/// let expr = parse("\\x.x").unwrap();
-/// let expr = parse("/x.x").unwrap();
-/// let expr = parse("|x.x").unwrap();
-/// ```
-pub fn parse(input: &str) -> Result<Expr, ParseError> {
-    Parser::parse(input)
-}
+pub use parser::{ParseError, parse};
+pub use reference::{reduce_once, replace, shift, simplify, substitute};
+pub use session::{PRELUDE, Reply, Session, SessionError};
 
 /// Parse and evaluate a lambda calculus expression.
-///
-/// This is a convenience function that combines parsing and evaluation
-/// with a default step limit.
-///
-/// # Arguments
-/// * `input` - The lambda calculus expression as a string
-/// * `max_steps` - Maximum number of reduction steps
-///
-/// # Returns
-/// * `Ok(Expr)` - The evaluated expression in normal form
-/// * `Err(_)` - If parsing or evaluation fails
 ///
 /// # Errors
 /// Returns an error if parsing fails or evaluation exceeds the step limit.
@@ -66,11 +57,10 @@ pub fn parse(input: &str) -> Result<Expr, ParseError> {
 /// ```
 /// use minilamb::parse_and_evaluate;
 ///
-/// // Identity function applied to itself
-/// let result = parse_and_evaluate("(λx.x) (λy.y)", 100).unwrap();
+/// let result = parse_and_evaluate(r"(\x. x) (\y. y)", 100).unwrap();
+/// assert_eq!(result.to_string(), r"\a. a");
 /// ```
 pub fn parse_and_evaluate(input: &str, max_steps: usize) -> Result<Expr> {
     let expr = parse(input)?;
-    let result = evaluate(&expr, max_steps)?;
-    Ok(result)
+    Ok(evaluate(&expr, max_steps)?)
 }

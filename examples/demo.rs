@@ -1,49 +1,42 @@
-use minilamb::{parse, parse_and_evaluate};
+//! Library tour: parsing, printing, evaluation and the interpreter session.
+
+use minilamb::{EvalConfig, Reply, Session, evaluate, evaluate_with, parse};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Test different lambda symbols
-    println!("Testing alternative lambda symbols:");
-    let expressions = ["λx.x", "\\x.x", "/x.x", "|x.x"];
-    for expr in &expressions {
-        let parsed = parse(expr)?;
-        println!("  {expr} -> {parsed}");
+    // One syntax for input and output: printed terms parse back.
+    let s = parse(r"\x y z. x z (y z)")?;
+    println!("S combinator: {s}");
+    println!("as De Bruijn: {s:?}");
+
+    // Numerals are Church numerals.
+    let two = parse(r"\f x. f (f x)")?;
+    println!("\\f x. f (f x) prints as {two}");
+
+    // Normal-order evaluation.
+    let expr = parse(r"(\x y. x) a ((\x. x x) (\x. x x))")?;
+    println!("K a omega => {}", evaluate(&expr, 1_000)?);
+
+    // Jets: a hand-written multiplication is recognised structurally.
+    let expr = parse(r"(\m n f. m (n f)) 30 40")?;
+    for jets in [false, true] {
+        let config = EvalConfig {
+            jets,
+            ..EvalConfig::default()
+        };
+        let (result, stats) = evaluate_with(&expr, &config)?;
+        println!(
+            "30 * 40 = {result} with jets {}: {} beta steps, {} jet hits",
+            if jets { "on" } else { "off" },
+            stats.beta_steps,
+            stats.jet_hits
+        );
     }
 
-    // Test De Bruijn vs Named variables
-    println!("\nTesting De Bruijn vs Named variables:");
-    let de_bruijn = parse("λ.1")?;
-    let named = parse("λx.x")?;
-    println!("  De Bruijn: λ.1 -> {de_bruijn}");
-    println!("  Named:     λx.x -> {named}");
-    let equal = de_bruijn == named;
-    println!("  Equal? {equal}");
-
-    // Test complex expressions
-    println!("\nTesting complex expressions:");
-
-    // Church boolean TRUE
-    let church_true = parse("λt.λf.t")?;
-    println!("  Church TRUE: λt.λf.t -> {church_true}");
-
-    // Church boolean FALSE
-    let church_false = parse("λt.λf.f")?;
-    println!("  Church FALSE: λt.λf.f -> {church_false}");
-
-    // Church numeral 2
-    let church_two = parse("λf.λx.f (f x)")?;
-    println!("  Church 2: λf.λx.f (f x) -> {church_two}");
-
-    // Test evaluation
-    println!("\nTesting evaluation:");
-
-    // Identity function applied to itself: (λx.x) (λy.y) -> (λy.y)
-    let identity_expr = "(λx.x) (λy.y)";
-    let result = parse_and_evaluate(identity_expr, 100)?;
-    println!("  {identity_expr} -> {result}");
-
-    // Application associativity: f g h -> ((f g) h)
-    let application = parse("λx.λy.λz.x y z")?;
-    println!("  Application: λx.λy.λz.x y z -> {application}");
-
+    // The interpreter: definitions, recursion by self-reference, prelude.
+    let mut session = Session::new();
+    session.execute(r"fact = \n. if (iszero n) 1 (mul n (fact (pred n)))")?;
+    if let Reply::Output(text) = session.execute("fact 12")? {
+        println!("fact 12 = {text}");
+    }
     Ok(())
 }

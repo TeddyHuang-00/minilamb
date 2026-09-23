@@ -1,0 +1,13 @@
+-- Lists from the prelude: nil, cons, head, tail, isnil, foldr, map, filter,
+-- range, sum, length.
+
+xs = range 1 11
+sum xs
+length xs
+product (range 1 6)
+sum (map (\n. mul n n) xs)
+sum (filter (\n. iszero (mod n 3)) xs)
+
+-- Symbols that are not defined stay free, so lists can hold anything.
+rev = \l. foldr (\x r. foldr cons (cons x nil) r) nil l
+head (rev (cons a (cons b (cons c nil))))

@@ -1,0 +1,64 @@
+-- minilamb prelude, loaded at startup unless --no-prelude is given.
+-- Numerals are Church numerals: 3 means \f x. f (f (f x)).
+
+-- Combinators
+I = \x. x
+K = \x y. x
+S = \x y z. x z (y z)
+B = \f g x. f (g x)
+C = \f x y. f y x
+W = \f x. f x x
+Y = \f. (\x. f (x x)) (\x. f (x x))
+id = I
+const = K
+compose = B
+flip = C
+
+-- Booleans
+true = \t f. t
+false = \t f. f
+if = \p a b. p a b
+not = \p. p false true
+and = \p q. p q p
+or = \p q. p p q
+xor = \p q. p (not q) q
+
+-- Pairs
+pair = \a b s. s a b
+fst = \p. p true
+snd = \p. p false
+
+-- Arithmetic. The evaluator recognises these terms (and alpha-equivalent
+-- copies) and computes them natively when the arguments are numerals.
+succ = \n f x. f (n f x)
+pred = \n f x. n (\g h. h (g f)) (\u. x) (\u. u)
+add = \m n f x. m f (n f x)
+sub = \m n. n pred m
+mul = \m n f. m (n f)
+pow = \m n. n (mul m) 1
+iszero = \n. n (\x. false) true
+leq = \m n. iszero (sub m n)
+lt = \m n. leq (succ m) n
+eq = \m n. and (leq m n) (leq n m)
+gt = \m n. lt n m
+geq = \m n. leq n m
+min = \m n. if (leq m n) m n
+max = \m n. if (leq m n) n m
+-- Division by zero does not terminate.
+div = \m n. if (lt m n) 0 (succ (div (sub m n) n))
+mod = \m n. if (lt m n) m (mod (sub m n) n)
+
+-- Lists, built from pairs: nil is (true, true), cons is (false, (h, t))
+nil = pair true true
+cons = \h t. pair false (pair h t)
+isnil = fst
+head = \l. fst (snd l)
+tail = \l. snd (snd l)
+foldr = \f z l. if (isnil l) z (f (head l) (foldr f z (tail l)))
+map = \f l. foldr (\x r. cons (f x) r) nil l
+filter = \p l. foldr (\x r. p x (cons x r) r) nil l
+length = foldr (\x n. succ n) 0
+sum = foldr add 0
+product = foldr mul 1
+-- range a b is the list a, a+1, ..., b-1
+range = \a b. if (lt a b) (cons a (range (succ a) b)) nil

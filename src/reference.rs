@@ -1,7 +1,14 @@
-use anyhow::{Result, bail};
-use thiserror::Error;
+//! Reference implementation on the public [`Expr`] tree.
+//!
+//! This is the original evaluator: every call to [`reduce_once`] clones the
+//! expression and searches for the leftmost-outermost redex from the root.
+//! It is kept as an executable specification for single-step tracing, as the
+//! baseline for benchmarks, and as an oracle in tests of the fast evaluator
+//! in [`crate::eval`].
 
-use crate::expr::Expr;
+use anyhow::{Result, bail};
+
+use crate::{eval::EvaluationError, expr::Expr};
 
 /// Adjusts De Bruijn indices to maintain correct variable bindings when
 /// entering or exiting lambda abstractions.
@@ -18,7 +25,7 @@ use crate::expr::Expr;
 ///
 /// # Examples
 /// ```
-/// use minilamb::{expr::Expr, engine::shift};
+/// use minilamb::{expr::Expr, reference::shift};
 ///
 /// // Prepare an expression for substitution into a deeper binding context
 /// let expr = Expr::BoundVar(3);  // References a binding 3 levels up
@@ -76,7 +83,7 @@ pub fn shift(delta: isize, cutoff: usize, expr: &Expr) -> Result<Expr> {
 ///
 /// # Examples
 /// ```
-/// use minilamb::{expr::Expr, engine::substitute};
+/// use minilamb::{expr::Expr, reference::substitute};
 ///
 /// // Replace variable 1 with expression 5 - implements (λx.x) 5 → 5
 /// let src = Expr::BoundVar(5);
@@ -126,7 +133,7 @@ pub fn substitute(idx: usize, src: &Expr, tgt: &Expr) -> Result<Expr> {
 ///
 /// # Examples
 /// ```
-/// use minilamb::{abs, app, engine::simplify};
+/// use minilamb::{abs, app, reference::simplify};
 ///
 /// // Transform nested single abstractions into multi-level form
 /// let verbose = abs!(1, abs!(1, 1));  // λ.λ.1
@@ -148,7 +155,9 @@ pub fn simplify(expr: &Expr) -> Expr {
 /// Compresses consecutive abstractions in an expression.
 ///
 /// Transforms consecutive single-level abstractions like `Abs(1,
-/// Box::new(Abs(1, body)))` into multi-level abstractions like `Abs(2, body)`.
+/// Box::new(Abs(1, body)))` into multi-level abstractions like `Abs(2, body)`
+/// and flattens application spines like `App([App([f, a]), b])` into
+/// `App([f, a, b])`.
 ///
 /// # Arguments
 /// * `expr` - The expression to compress
@@ -172,8 +181,15 @@ fn compress_abstractions(expr: &Expr) -> Expr {
             }
         }
         App(exprs) => {
-            let compressed_exprs: Vec<Expr> = exprs.iter().map(compress_abstractions).collect();
-            App(compressed_exprs)
+            let mut items = Vec::with_capacity(exprs.len());
+            for (i, expr) in exprs.iter().enumerate() {
+                match compress_abstractions(expr) {
+                    // `(f a) b` and `f a b` are the same term; keep one shape
+                    App(inner) if i == 0 => items.extend(inner),
+                    other => items.push(other),
+                }
+            }
+            App(items)
         }
     }
 }
@@ -270,7 +286,7 @@ pub(crate) fn index_to_name(index: usize) -> String {
 ///
 /// # Examples
 /// ```
-/// use minilamb::{abs, app, expr::Expr, engine::replace};
+/// use minilamb::{abs, app, expr::Expr, reference::replace};
 ///
 /// // Replace 'x' with 'y' in expression: x → y
 /// let substitute = Expr::FreeVar("y".to_string());
@@ -340,22 +356,6 @@ fn replace_with_depth(
     }
 }
 
-/// Errors that can occur during lambda calculus evaluation.
-///
-/// This enum represents the different failure modes when evaluating
-/// lambda expressions.
-#[derive(Debug, Clone, Error)]
-pub enum EvaluationError {
-    /// Evaluation exceeded the maximum number of reduction steps.
-    /// Contains the limit that was exceeded.
-    #[error("Reduction limit of {0} steps exceeded")]
-    ReductionLimitExceeded(usize),
-    /// The expression is invalid or malformed.
-    /// Contains a description of the problem.
-    #[error("Invalid expression: {0}")]
-    InvalidExpression(String),
-}
-
 /// Advances lambda calculus computation by one logical step using β-reduction.
 ///
 /// The function employs normal order evaluation (leftmost-outermost first),
@@ -378,7 +378,7 @@ pub enum EvaluationError {
 /// ```
 /// use minilamb::{abs, app};
 /// use minilamb::expr::Expr;
-/// use minilamb::engine::reduce_once;
+/// use minilamb::reference::reduce_once;
 ///
 /// // Step through function application: (λx.x) y → y
 /// let identity = abs!(1, 1);
@@ -465,7 +465,7 @@ pub fn reduce_once(expr: &Expr) -> Result<Option<Expr>> {
 /// ```
 /// use minilamb::{abs, app};
 /// use minilamb::expr::Expr;
-/// use minilamb::engine::evaluate;
+/// use minilamb::reference::evaluate;
 ///
 /// // Evaluate function application to get final result
 /// let identity = abs!(1, 1);
@@ -479,6 +479,14 @@ pub fn reduce_once(expr: &Expr) -> Result<Option<Expr>> {
 /// // let three = evaluate(&sum, 1000).unwrap();
 /// ```
 pub fn evaluate(expr: &Expr, max_steps: usize) -> Result<Expr> {
+    evaluate_counting(expr, max_steps).map(|(expr, _)| expr)
+}
+
+/// Like [`evaluate`], also returning the number of beta steps taken.
+///
+/// # Errors
+/// Same as [`evaluate`].
+pub fn evaluate_counting(expr: &Expr, max_steps: usize) -> Result<(Expr, usize)> {
     let mut current = expr.clone();
     let mut steps = 0;
 
@@ -488,7 +496,7 @@ pub fn evaluate(expr: &Expr, max_steps: usize) -> Result<Expr> {
                 current = reduced;
                 steps += 1;
             }
-            None => return Ok(simplify(&current)), // Normal form reached, simplify before returning
+            None => return Ok((simplify(&current), steps)),
         }
     }
 
@@ -542,8 +550,8 @@ mod tests {
 
     #[test]
     fn test_shift_underflow_error() {
-        // Should error when shifting would cause underflow (result would be zero or
-        // negative)
+        // Should error when shifting would cause underflow (result would be
+        // zero or negative)
         let expr = 2.into_expr();
         let result = shift(-3, 1, &expr); // 2 > 1, so 2-3 would underflow
         assert!(result.is_err());
@@ -568,7 +576,8 @@ mod tests {
 
     #[test]
     fn test_shift_app() {
-        // (1 2) with shift(1, 2) should become (1 2) - neither 1 nor 2 > cutoff 2
+        // (1 2) with shift(1, 2) should become (1 2) - neither 1 nor 2 > cutoff
+        // 2
         let expr = app!(1, 2);
         let result = shift(1, 2, &expr).unwrap();
         assert_eq!(result, app!(1, 2));
@@ -590,8 +599,8 @@ mod tests {
 
     #[test]
     fn test_substitute_exact_match() {
-        // Substituting variable 1 with variable 5 in variable 1 should give variable 5
-        // (no additional shifting needed)
+        // Substituting variable 1 with variable 5 in variable 1 should give
+        // variable 5 (no additional shifting needed)
         let src = 5.into_expr();
         let tgt = 1.into_expr();
         let result = substitute(1, &src, &tgt).unwrap();
@@ -600,7 +609,8 @@ mod tests {
 
     #[test]
     fn test_substitute_no_match() {
-        // Substituting variable 1 with variable 5 in variable 2 should give variable 2
+        // Substituting variable 1 with variable 5 in variable 2 should give
+        // variable 2
         let src = 5.into_expr();
         let tgt = 2.into_expr();
         let result = substitute(1, &src, &tgt).unwrap();
@@ -616,8 +626,8 @@ mod tests {
         let result = substitute(1, &src, &tgt).unwrap();
         assert_eq!(result, abs!(1, 1));
 
-        // substitute(1, var(2), λ.2) - variable 2 matches idx+level=2, substitute with
-        // shifted src
+        // substitute(1, var(2), λ.2) - variable 2 matches idx+level=2,
+        // substitute with shifted src
         let src = 2.into_expr();
         let tgt = abs!(1, 2);
         let result = substitute(1, &src, &tgt).unwrap();
@@ -641,7 +651,8 @@ mod tests {
     #[test]
     fn test_substitute_complex_expr() {
         // Test substitution in a complex expression: (λ.1) 2
-        // substitute(2, var(9), (λ.1) 2) should give (λ.1) 9 (direct replacement)
+        // substitute(2, var(9), (λ.1) 2) should give (λ.1) 9 (direct
+        // replacement)
         let src = 9.into_expr();
         let abs_expr = abs!(1, 1);
         let tgt = app!(abs_expr.clone(), 2);
@@ -761,7 +772,8 @@ mod tests {
 
     #[test]
     fn test_simplify_already_simplified() {
-        // Already simplified expressions should remain unchanged (bound variables)
+        // Already simplified expressions should remain unchanged (bound
+        // variables)
         let expr = abs!(3, 1);
         let simplified = simplify(&expr);
         assert_eq!(simplified, expr);
@@ -774,7 +786,8 @@ mod tests {
 
     #[test]
     fn test_simplify_non_consecutive_abstractions() {
-        // λ.(1 λ.2) should only simplify the inner abstraction, not combine them
+        // λ.(1 λ.2) should only simplify the inner abstraction, not combine
+        // them
         let non_consecutive = abs!(1, app!(1, abs!(1, 2)));
         let simplified = simplify(&non_consecutive);
         // The outer abstraction should remain single-level since they're not
@@ -808,10 +821,11 @@ mod tests {
 
     #[test]
     fn test_simplify_with_normalization() {
-        // Test that simplify compresses abstractions and normalizes free variables
+        // Test that simplify compresses abstractions and normalizes free
+        // variables
 
-        // λ.λ.5 → λλ.c (compression + normalization: 5 > binding_depth 2, so 5-2-1=2 →
-        // c)
+        // λ.λ.5 → λλ.c (compression + normalization: 5 > binding_depth 2, so
+        // 5-2-1=2 → c)
         let expr = abs!(1, abs!(1, 5));
         let simplified = simplify(&expr);
         assert_eq!(simplified, abs!(2, "c"));
@@ -1016,7 +1030,8 @@ mod tests {
         // Test shift doesn't underflow
         let expr = abs!(1, 2);
         let result = shift(-3, 2, &expr);
-        // This should not cause underflow since variable 2 is not > cutoff 2+1=3
+        // This should not cause underflow since variable 2 is not > cutoff
+        // 2+1=3
         assert!(result.is_ok());
 
         // Test substitute works for real patterns
@@ -1037,12 +1052,14 @@ mod tests {
     #[test]
     fn test_reduce_once_identity_application() {
         // (λx.x) y → y
-        // After substitution and shift down, y (which was free var 2) becomes var 1
+        // After substitution and shift down, y (which was free var 2) becomes
+        // var 1
         let identity = abs!(1, 1);
         let app = app!(identity, 2);
 
         let result = reduce_once(&app).unwrap();
-        // The result should be BoundVar(2) since free variable in 1-based indexing
+        // The result should be BoundVar(2) since free variable in 1-based
+        // indexing
         assert_eq!(result, Some(Expr::BoundVar(2)));
     }
 
@@ -1054,22 +1071,23 @@ mod tests {
         let app2 = app!(app1, 4);
 
         let result = reduce_once(&app2).unwrap();
-        // After substitution and shift, arg1 (var 3) becomes var 4 in the abstraction
-        // body
+        // After substitution and shift, arg1 (var 3) becomes var 4 in the
+        // abstraction body
         let expected = app!(abs!(1, 4), 4);
         assert_eq!(result, Some(expected));
     }
 
     #[test]
     fn test_reduce_once_nested_abstraction() {
-        // λx.(λy.z) x → λx.z  where z is a free variable (index 1 in outer context)
-        // This avoids the underflow issue by using a free variable instead of bound
-        // variable
+        // λx.(λy.z) x → λx.z  where z is a free variable (index 1 in outer
+        // context) This avoids the underflow issue by using a free variable
+        // instead of bound variable
         let inner_app = app!(abs!(1, 2), 1);
         let outer_abs = abs!(1, inner_app);
 
         let result = reduce_once(&outer_abs).unwrap();
-        // After substitution and shift, the free variable z (index 2) becomes index 1
+        // After substitution and shift, the free variable z (index 2) becomes
+        // index 1
         let expected = abs!(1, 1);
         assert_eq!(result, Some(expected));
     }
@@ -1166,8 +1184,8 @@ mod tests {
         let app2 = app!(app1, 2);
         let app3 = app!(app2, 3);
 
-        // After multiple reductions and shifts, this should result in some valid
-        // expression
+        // After multiple reductions and shifts, this should result in some
+        // valid expression
         let result = evaluate(&app3, 100).unwrap();
         // The exact result depends on the complex reduction sequence
         // Let's just check that it doesn't error and produces some result
@@ -1213,8 +1231,8 @@ mod tests {
     #[test]
     fn test_multi_argument_application_evaluation() {
         // Test that multi-argument applications evaluate correctly
-        // With multi-level abstractions, each application reduces the level by 1
-        // (λλλ.3) a b c → (λλ.a) b c → (λ.a) c → a
+        // With multi-level abstractions, each application reduces the level by
+        // 1 (λλλ.3) a b c → (λλ.a) b c → (λ.a) c → a
         let expr = app!(abs!(3, 3), "a", "b", "c");
         let result = evaluate(&expr, 100).unwrap();
 
@@ -1436,7 +1454,8 @@ mod tests {
     #[test]
     fn test_replace_with_shifting() {
         // Replace 'x' with bound variable in abstraction: λ.x → λ.2
-        // The substitute (BoundVar(1)) gets shifted by the abstraction level (1)
+        // The substitute (BoundVar(1)) gets shifted by the abstraction level
+        // (1)
         let substitute = Expr::BoundVar(1);
         let target = abs!(1, "x");
         let result = replace("x", &substitute, &target).unwrap();
@@ -1445,8 +1464,9 @@ mod tests {
 
     #[test]
     fn test_replace_multi_level_abstraction() {
-        // Replace 'x' with bound variable in multi-level abstraction: λλ.x → λλ.3
-        // The substitute (BoundVar(1)) gets shifted by the abstraction levels (2)
+        // Replace 'x' with bound variable in multi-level abstraction: λλ.x →
+        // λλ.3 The substitute (BoundVar(1)) gets shifted by the abstraction
+        // levels (2)
         let substitute = Expr::BoundVar(1);
         let target = abs!(2, "x");
         let result = replace("x", &substitute, &target).unwrap();
@@ -1507,8 +1527,8 @@ mod tests {
 
     #[test]
     fn test_replace_with_bound_vars_shifted() {
-        // Replace 'x' with expression containing bound variables that need shifting
-        // x with substitute (1 2) in λλ.x becomes λλ.(3 4)
+        // Replace 'x' with expression containing bound variables that need
+        // shifting x with substitute (1 2) in λλ.x becomes λλ.(3 4)
         let substitute = app!(1, 2);
         let target = abs!(2, "x");
         let result = replace("x", &substitute, &target).unwrap();
