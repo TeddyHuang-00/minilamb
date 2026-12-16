@@ -30,4 +30,6 @@ Thumbs.db
 *.tmp
 *.bak
 *.md
+!README.md
+!docs/wasm-api-design.md
 .cursor/
