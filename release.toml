@@ -1,0 +1,10 @@
+allow-branch = ["main"]
+consolidate-commits = true
+dependent-version = "upgrade"
+pre-release-commit-message = "chore(release): bump version to v{{version}}"
+tag-name = "v{{version}}"
+tag-message = "Release v{{version}}"
+publish = false
+push = false
+tag = false
+verify = false

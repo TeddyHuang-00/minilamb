@@ -29,6 +29,7 @@ Thumbs.db
 *.bak
 *.md
 !README.md
+!CHANGELOG.md
 !typst/README.md
 !web/README.md
 !docs/wasm-api-design.md

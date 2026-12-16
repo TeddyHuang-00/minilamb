@@ -1,5 +1,7 @@
 WORKSPACE_FLAGS := "--workspace --all-targets --locked"
 
+import "recipes/release.just"
+
 # Format code
 format:
     cargo +nightly fmt --all
