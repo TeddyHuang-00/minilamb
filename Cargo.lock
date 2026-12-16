@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "minilamb"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -65,14 +65,14 @@ dependencies = [
 
 [[package]]
 name = "minilamb-typst"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "minilamb",
 ]
 
 [[package]]
 name = "minilamb-web"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "js-sys",
  "minilamb",

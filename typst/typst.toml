@@ -1,6 +1,6 @@
 [package]
 name = "minilamb"
-version = "0.2.1"
+version = "0.2.2"
 entrypoint = "lib.typ"
 authors = ["Nan Huang <teddyhuangnan@gmail.com>"]
 license = "MIT OR Apache-2.0"

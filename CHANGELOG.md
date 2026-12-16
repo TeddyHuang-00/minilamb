@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.2] - 2026-12-16
+
+### ⚙️ Miscellaneous Tasks
+
+- Add renovate config
+- Fix Typst copy filter, clean web pkg, and npm OIDC setup
+- Lint staged Typst package with typst-package-check
+
 ## [0.2.1] - 2026-12-16
 
 ### 🐛 Bug Fixes
