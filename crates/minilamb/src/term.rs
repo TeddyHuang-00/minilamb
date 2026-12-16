@@ -34,12 +34,53 @@ pub enum Kind {
     Num(u64),
 }
 
+/// Structured AST node suitable for serialization to WASM hosts without
+/// expanding large Church numerals into unary chains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AstNode {
+    Bound(usize),
+    Free(String),
+    Abs {
+        param: Option<String>,
+        level: usize,
+        body: Box<Self>,
+    },
+    App(Vec<Self>),
+    Num(u64),
+}
+
 #[derive(Debug)]
 struct Node {
     kind: Kind,
     fv: usize,
     nf: bool,
     hash: u64,
+    depth: usize,
+}
+
+impl Drop for Node {
+    // Iterative drop prevents deep terms (such as unfolded numerals or long
+    // lists) from overflowing the small 1 MiB WASM shadow stack.
+    fn drop(&mut self) {
+        fn drain_children(kind: &mut Kind, stack: &mut Vec<Term>) {
+            match std::mem::replace(kind, Kind::Num(0)) {
+                Kind::Abs(body) => stack.push(body),
+                Kind::App(head, args) => {
+                    stack.push(head);
+                    stack.extend(args);
+                }
+                Kind::Var(_) | Kind::Free(_) | Kind::Num(_) => {}
+            }
+        }
+
+        let mut stack = Vec::new();
+        drain_children(&mut self.kind, &mut stack);
+        while let Some(child) = stack.pop() {
+            if let Ok(mut node) = Rc::try_unwrap(child.0) {
+                drain_children(&mut node.kind, &mut stack);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -72,21 +113,27 @@ fn numeral_body(mut t: &Term) -> Option<u64> {
 }
 
 impl Term {
-    fn make(kind: Kind, fv: usize, nf: bool, hash: u64) -> Self {
-        Self(Rc::new(Node { kind, fv, nf, hash }))
+    fn make(kind: Kind, fv: usize, nf: bool, hash: u64, depth: usize) -> Self {
+        Self(Rc::new(Node {
+            kind,
+            fv,
+            nf,
+            hash,
+            depth,
+        }))
     }
 
     pub fn var(k: usize) -> Self {
-        Self::make(Kind::Var(k), k, true, mix(1, k as u64))
+        Self::make(Kind::Var(k), k, true, mix(1, k as u64), 1)
     }
 
     pub fn free(name: Rc<str>) -> Self {
         let hash = mix(2, hash_str(&name));
-        Self::make(Kind::Free(name), 0, true, hash)
+        Self::make(Kind::Free(name), 0, true, hash, 1)
     }
 
     pub fn num(n: u64) -> Self {
-        Self::make(Kind::Num(n), 0, true, mix(5, n))
+        Self::make(Kind::Num(n), 0, true, mix(5, n), 1)
     }
 
     /// Builds `\. body`, turning numeral-shaped terms into `Num`.
@@ -99,7 +146,8 @@ impl Term {
         let fv = body.fv().saturating_sub(1);
         let nf = body.nf();
         let hash = mix(3, body.hash());
-        Self::make(Kind::Abs(body), fv, nf, hash)
+        let depth = body.depth() + 1;
+        Self::make(Kind::Abs(body), fv, nf, hash, depth)
     }
 
     /// Builds `head args...`, flattening nested spines.
@@ -129,12 +177,14 @@ impl Term {
             Kind::Abs(_) | Kind::Num(_) => (false, mix(4, head.hash())),
         };
         let mut fv = head.fv();
+        let mut max_child_depth = head.depth();
         for arg in &args {
             fv = fv.max(arg.fv());
             nf &= arg.nf();
             hash = mix(hash, arg.hash());
+            max_child_depth = max_child_depth.max(arg.depth());
         }
-        Self::make(Kind::App(head, args), fv, nf, hash)
+        Self::make(Kind::App(head, args), fv, nf, hash, max_child_depth + 1)
     }
 
     /// The head and all arguments of an application, looking through spines
@@ -168,6 +218,11 @@ impl Term {
         self.0.hash
     }
 
+    /// Structural AST depth of this term (leaves have depth 1).
+    pub fn depth(&self) -> usize {
+        self.0.depth
+    }
+
     /// Identity of the shared node, for memoization keyed by sharing.
     pub fn id(&self) -> usize {
         Rc::as_ptr(&self.0) as usize
@@ -198,8 +253,14 @@ impl Term {
             Expr::BoundVar(k) => Ok(Self::var(*k)),
             Expr::FreeVar(name) => Ok(Self::free(name.as_str().into())),
             Expr::Abs(level, body) => {
-                let mut t = Self::from_expr(body)?;
-                for _ in 0..*level {
+                let mut total = *level;
+                let mut cur = body.as_ref();
+                while let Expr::Abs(inner_level, inner_body) = cur {
+                    total += *inner_level;
+                    cur = inner_body.as_ref();
+                }
+                let mut t = Self::from_expr(cur)?;
+                for _ in 0..total {
                     t = Self::abs(t);
                 }
                 Ok(t)
@@ -253,6 +314,49 @@ impl Term {
                     items.push(arg.to_expr()?);
                 }
                 Ok(Expr::App(items))
+            }
+        }
+    }
+
+    /// Converts to a structured [`AstNode`] without expanding [`Kind::Num`].
+    #[must_use]
+    pub fn to_ast(&self) -> AstNode {
+        match self.kind() {
+            Kind::Var(k) => AstNode::Bound(*k),
+            Kind::Free(name) => AstNode::Free(name.to_string()),
+            Kind::Num(n) => AstNode::Num(*n),
+            Kind::Abs(_) => {
+                let mut level = 0;
+                let mut t = self;
+                while let Kind::Abs(body) = t.kind() {
+                    level += 1;
+                    t = body;
+                }
+                match t.to_ast() {
+                    AstNode::Abs {
+                        param: None,
+                        level: inner,
+                        body,
+                    } => AstNode::Abs {
+                        param: None,
+                        level: level + inner,
+                        body,
+                    },
+                    other => AstNode::Abs {
+                        param: None,
+                        level,
+                        body: Box::new(other),
+                    },
+                }
+            }
+            Kind::App(..) => {
+                let (head, args) = self.spine();
+                let mut items = Vec::with_capacity(args.len() + 1);
+                items.push(head.to_ast());
+                for arg in args {
+                    items.push(arg.to_ast());
+                }
+                AstNode::App(items)
             }
         }
     }
@@ -444,5 +548,14 @@ mod tests {
             Term::abs(Term::app(Term::var(2), vec![Term::var(1)]))
         );
         assert!(abstract_free(&t, "g", 0).is_none());
+    }
+
+    #[test]
+    fn iterative_drop_handles_deep_terms() {
+        let mut t = Term::var(1);
+        for _ in 0..50_000 {
+            t = Term::abs(t);
+        }
+        drop(t);
     }
 }

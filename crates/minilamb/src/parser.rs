@@ -20,6 +20,20 @@ use crate::{
     term::{Term, shift},
 };
 
+/// Maximum lambda/parenthesis nesting depth accepted by the parser.
+pub const MAX_PARSE_DEPTH: usize = 256;
+
+/// 1-based source location for a [`ParseError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceLocation {
+    /// 0-based character offset from the start of the input.
+    pub offset: usize,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based character column within the line.
+    pub column: usize,
+}
+
 /// A parse failure. `position` is a 0-based character offset into the input.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ParseError {
@@ -33,6 +47,8 @@ pub enum ParseError {
     },
     #[error("numeral at column {} is too large", position + 1)]
     NumeralTooLarge { position: usize },
+    #[error("expression nesting limit ({MAX_PARSE_DEPTH}) exceeded at column {}", position + 1)]
+    NestingTooDeep { position: usize },
 }
 
 impl ParseError {
@@ -42,7 +58,29 @@ impl ParseError {
         match self {
             Self::UnexpectedChar { position, .. }
             | Self::UnexpectedToken { position, .. }
-            | Self::NumeralTooLarge { position } => *position,
+            | Self::NumeralTooLarge { position }
+            | Self::NestingTooDeep { position } => *position,
+        }
+    }
+
+    /// Computes 1-based line and column within `source`.
+    #[must_use]
+    pub fn location(&self, source: &str) -> SourceLocation {
+        let offset = self.position();
+        let mut line = 1;
+        let mut column = 1;
+        for ch in source.chars().take(offset) {
+            if ch == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+        SourceLocation {
+            offset,
+            line,
+            column,
         }
     }
 }
@@ -71,16 +109,71 @@ pub fn parse(input: &str) -> Result<Expr, ParseError> {
 }
 
 /// A top-level interpreter statement.
-pub(crate) enum Statement {
-    Define(String, Term),
-    Eval(Term),
+pub(crate) enum Statement<T = Term> {
+    Define(String, T),
+    Eval(T),
+}
+
+pub(crate) trait TermBuilder {
+    type Output;
+
+    fn var(&mut self, index: usize) -> Self::Output;
+    fn free(&mut self, name: &str) -> Self::Output;
+    fn num(&mut self, value: u64) -> Self::Output;
+    fn abs(&mut self, param: &str, body: Self::Output) -> Self::Output;
+    fn app(&mut self, head: Self::Output, args: Vec<Self::Output>) -> Self::Output;
+    fn resolve(&mut self, name: &str, depth: usize) -> Option<Self::Output>;
 }
 
 pub(crate) type Resolver<'a> = dyn Fn(&str) -> Option<Term> + 'a;
 
+struct FastBuilder<'a>(&'a Resolver<'a>);
+
+impl TermBuilder for FastBuilder<'_> {
+    type Output = Term;
+
+    fn var(&mut self, index: usize) -> Self::Output {
+        Term::var(index)
+    }
+
+    fn free(&mut self, name: &str) -> Self::Output {
+        Term::free(Rc::from(name))
+    }
+
+    fn num(&mut self, value: u64) -> Self::Output {
+        Term::num(value)
+    }
+
+    fn abs(&mut self, _param: &str, body: Self::Output) -> Self::Output {
+        Term::abs(body)
+    }
+
+    fn app(&mut self, head: Self::Output, args: Vec<Self::Output>) -> Self::Output {
+        Term::app(head, args)
+    }
+
+    fn resolve(&mut self, name: &str, depth: usize) -> Option<Self::Output> {
+        (self.0)(name).map(|term| shift(&term, depth, 0))
+    }
+}
+
 /// Parses an expression, inlining free names that `resolve` knows.
 pub(crate) fn parse_term(input: &str, resolve: &Resolver) -> Result<Term, ParseError> {
-    let mut parser = Parser::new(input, resolve, None)?;
+    parse_term_with(input, &mut FastBuilder(resolve))
+}
+
+pub(crate) fn parse_term_with<B: TermBuilder>(
+    input: &str,
+    builder: &mut B,
+) -> Result<B::Output, ParseError> {
+    let mut parser = Parser {
+        tokens: lex(input)?,
+        pos: 0,
+        depth: 0,
+        binders: Vec::new(),
+        builder,
+        exclude: None,
+    };
     let term = parser.expr()?;
     parser.expect_end()?;
     Ok(term)
@@ -92,7 +185,14 @@ pub(crate) fn parse_term(input: &str, resolve: &Resolver) -> Result<Term, ParseE
 pub(crate) fn parse_statement(
     input: &str,
     resolve: &Resolver,
-) -> Result<Option<Statement>, ParseError> {
+) -> Result<Option<Statement<Term>>, ParseError> {
+    parse_statement_with(input, &mut FastBuilder(resolve))
+}
+
+pub(crate) fn parse_statement_with<B: TermBuilder>(
+    input: &str,
+    builder: &mut B,
+) -> Result<Option<Statement<B::Output>>, ParseError> {
     let tokens = lex(input)?;
     match tokens.as_slice() {
         [(Token::Eof, _)] => Ok(None),
@@ -101,8 +201,9 @@ pub(crate) fn parse_statement(
             let mut parser = Parser {
                 tokens,
                 pos: 2,
+                depth: 0,
                 binders: Vec::new(),
-                resolve,
+                builder,
                 exclude: Some(name.clone()),
             };
             let body = parser.expr()?;
@@ -113,8 +214,9 @@ pub(crate) fn parse_statement(
             let mut parser = Parser {
                 tokens,
                 pos: 0,
+                depth: 0,
                 binders: Vec::new(),
-                resolve,
+                builder,
                 exclude: None,
             };
             let body = parser.expr()?;
@@ -177,7 +279,7 @@ fn lex(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
                 }
                 continue;
             }
-            '\\' => Token::Lambda,
+            '\\' | 'λ' => Token::Lambda,
             '.' => Token::Dot,
             '(' => Token::LParen,
             ')' => Token::RParen,
@@ -215,29 +317,16 @@ fn lex(input: &str) -> Result<Vec<(Token, usize)>, ParseError> {
     Ok(tokens)
 }
 
-struct Parser<'a> {
+struct Parser<'a, B: TermBuilder> {
     tokens: Vec<(Token, usize)>,
     pos: usize,
+    depth: usize,
     binders: Vec<String>,
-    resolve: &'a Resolver<'a>,
+    builder: &'a mut B,
     exclude: Option<String>,
 }
 
-impl<'a> Parser<'a> {
-    fn new(
-        input: &str,
-        resolve: &'a Resolver<'a>,
-        exclude: Option<String>,
-    ) -> Result<Self, ParseError> {
-        Ok(Self {
-            tokens: lex(input)?,
-            pos: 0,
-            binders: Vec::new(),
-            resolve,
-            exclude,
-        })
-    }
-
+impl<B: TermBuilder> Parser<'_, B> {
     fn peek(&self) -> &Token {
         // lex always ends with Eof and the parser never advances past it
         &self.tokens[self.pos.min(self.tokens.len() - 1)].0
@@ -251,6 +340,15 @@ impl<'a> Parser<'a> {
         if self.pos < self.tokens.len() - 1 {
             self.pos += 1;
         }
+    }
+
+    fn check_depth(&self) -> Result<(), ParseError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(ParseError::NestingTooDeep {
+                position: self.position(),
+            });
+        }
+        Ok(())
     }
 
     fn error(&self, expected: &'static str) -> ParseError {
@@ -269,7 +367,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expr(&mut self) -> Result<Term, ParseError> {
+    fn expr(&mut self) -> Result<B::Output, ParseError> {
         if *self.peek() == Token::Lambda {
             return self.lambda();
         }
@@ -285,10 +383,11 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
-        Ok(Term::app(head, args))
+        Ok(self.builder.app(head, args))
     }
 
-    fn lambda(&mut self) -> Result<Term, ParseError> {
+    fn lambda(&mut self) -> Result<B::Output, ParseError> {
+        self.check_depth()?;
         self.advance();
         let mut count = 0;
         while let Token::Ident(name) = self.peek() {
@@ -303,15 +402,17 @@ impl<'a> Parser<'a> {
             return Err(self.error("'.'"));
         }
         self.advance();
+        self.depth += 1;
         let mut body = self.expr()?;
+        self.depth -= 1;
         for _ in 0..count {
-            self.binders.pop();
-            body = Term::abs(body);
+            let param = self.binders.pop().unwrap_or_default();
+            body = self.builder.abs(&param, body);
         }
         Ok(body)
     }
 
-    fn atom(&mut self) -> Result<Term, ParseError> {
+    fn atom(&mut self) -> Result<B::Output, ParseError> {
         match self.peek().clone() {
             Token::Ident(name) => {
                 self.advance();
@@ -319,11 +420,14 @@ impl<'a> Parser<'a> {
             }
             Token::Num(n) => {
                 self.advance();
-                Ok(Term::num(n))
+                Ok(self.builder.num(n))
             }
             Token::LParen => {
+                self.check_depth()?;
                 self.advance();
+                self.depth += 1;
                 let inner = self.expr()?;
+                self.depth -= 1;
                 if *self.peek() != Token::RParen {
                     return Err(self.error("')'"));
                 }
@@ -334,17 +438,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn name(&self, name: &str) -> Term {
+    fn name(&mut self, name: &str) -> B::Output {
         if let Some(i) = self.binders.iter().rev().position(|b| b == name) {
-            return Term::var(i + 1);
+            return self.builder.var(i + 1);
         }
         if self.exclude.as_deref() != Some(name)
-            && let Some(term) = (self.resolve)(name)
+            && let Some(term) = self.builder.resolve(name, self.binders.len())
         {
-            // Definitions are closed, so this shift is normally a no-op.
-            return shift(&term, self.binders.len(), 0);
+            return term;
         }
-        Term::free(Rc::from(name))
+        self.builder.free(name)
     }
 }
 
@@ -467,5 +570,37 @@ mod tests {
             app!("f", abs!(2, 1)),
             "own name stays free, other names resolve"
         );
+    }
+
+    #[test]
+    fn unicode_lambda_and_locations() {
+        assert_eq!(p("λx y. x"), p(r"\x y. x"));
+        let src = "x = 1\ny = (\n  z";
+        let err = parse(src).unwrap_err();
+        assert_eq!(
+            err.location(src),
+            SourceLocation {
+                offset: 2,
+                line: 1,
+                column: 3,
+            }
+        );
+        let multiline = "x\n  )";
+        let err = parse(multiline).unwrap_err();
+        assert_eq!(
+            err.location(multiline),
+            SourceLocation {
+                offset: 4,
+                line: 2,
+                column: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn deep_nesting_returns_error() {
+        let deep = format!("{}x{}", "(".repeat(300), ")".repeat(300));
+        let err = parse(&deep).unwrap_err();
+        assert!(matches!(err, ParseError::NestingTooDeep { .. }));
     }
 }

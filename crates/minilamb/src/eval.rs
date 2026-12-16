@@ -38,7 +38,19 @@ pub enum EvaluationError {
     /// The result is a numeral too large to expand into an `Expr`.
     #[error("Numeral {0} is too large to expand into an expression")]
     NumeralTooLarge(u64),
+    /// Evaluation exceeded the configured recursion depth limit.
+    #[error("Recursion depth limit of {0} exceeded")]
+    DepthLimitExceeded(usize),
 }
+
+/// Default memoization table capacity on native targets.
+pub const DEFAULT_MEMO_LIMIT: usize = 1 << 20;
+
+/// Conservative recursion depth limit for `wasm32` environments.
+pub const WASM_MAX_DEPTH: usize = 256;
+
+/// Conservative memoization capacity for `wasm32` environments.
+pub const WASM_MEMO_LIMIT: usize = 1 << 16;
 
 /// Evaluation settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +64,11 @@ pub struct EvalConfig {
     /// Reuse the reduction of a closed subterm across all its copies. This
     /// does not change results or termination, only the number of steps.
     pub sharing: bool,
+    /// Optional recursion depth limit to avoid overflowing small stacks such as
+    /// WASM's 1 MiB shadow stack.
+    pub max_depth: Option<usize>,
+    /// Maximum entries kept in each sharing memo table before clearing.
+    pub memo_limit: usize,
 }
 
 impl EvalConfig {
@@ -63,22 +80,46 @@ impl EvalConfig {
             max_steps,
             jets: false,
             sharing: false,
+            max_depth: None,
+            memo_limit: DEFAULT_MEMO_LIMIT,
+        }
+    }
+
+    /// Resource-bounded configuration tuned for `wasm32` environments (Typst
+    /// plugins and browsers).
+    #[must_use]
+    pub const fn wasm() -> Self {
+        Self {
+            max_steps: 1_000_000,
+            jets: true,
+            sharing: true,
+            max_depth: Some(WASM_MAX_DEPTH),
+            memo_limit: WASM_MEMO_LIMIT,
         }
     }
 }
 
 impl Default for EvalConfig {
     fn default() -> Self {
-        Self {
-            max_steps: 10_000_000,
-            jets: true,
-            sharing: true,
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::wasm()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                max_steps: 10_000_000,
+                jets: true,
+                sharing: true,
+                max_depth: None,
+                memo_limit: DEFAULT_MEMO_LIMIT,
+            }
         }
     }
 }
 
 /// Counters collected during one evaluation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
     /// Beta reductions performed.
     pub beta_steps: usize,
@@ -135,15 +176,15 @@ pub fn evaluate_with(expr: &Expr, config: &EvalConfig) -> Result<(Expr, Stats), 
 /// address from being reused by a different term while the entry exists.
 type Memo = HashMap<usize, (Term, Term)>;
 
-/// Entries before a memo is cleared, to bound memory on long runs.
-const MEMO_LIMIT: usize = 1 << 20;
-
 fn recall(memo: &Memo, term: &Term) -> Option<Term> {
     memo.get(&term.id()).map(|(_, result)| result.clone())
 }
 
-fn remember(memo: &mut Memo, term: &Term, result: &Term) {
-    if memo.len() >= MEMO_LIMIT {
+fn remember(memo: &mut Memo, limit: usize, term: &Term, result: &Term) {
+    if limit == 0 {
+        return;
+    }
+    if memo.len() >= limit {
         memo.clear();
     }
     memo.insert(term.id(), (term.clone(), result.clone()));
@@ -151,6 +192,8 @@ fn remember(memo: &mut Memo, term: &Term, result: &Term) {
 
 pub(crate) struct Machine {
     max_steps: usize,
+    max_depth: Option<usize>,
+    memo_limit: usize,
     steps: usize,
     jets: Option<Rc<JetTable>>,
     sharing: bool,
@@ -165,6 +208,8 @@ impl Machine {
     pub(crate) fn new(config: &EvalConfig) -> Self {
         Self {
             max_steps: config.max_steps,
+            max_depth: config.max_depth,
+            memo_limit: config.memo_limit,
             steps: 0,
             jets: config.jets.then(jets::table),
             sharing: config.sharing,
@@ -172,6 +217,15 @@ impl Machine {
             head_memo: Memo::new(),
             stats: Stats::default(),
         }
+    }
+
+    const fn check_depth(&self, depth: usize) -> Result<(), EvaluationError> {
+        if let Some(limit) = self.max_depth
+            && depth > limit
+        {
+            return Err(EvaluationError::DepthLimitExceeded(limit));
+        }
+        Ok(())
     }
 
     const fn charge(&mut self, steps: usize) -> Result<(), EvaluationError> {
@@ -185,6 +239,12 @@ impl Machine {
     /// Normalizes `term` in normal order: reduce the head, then normalize the
     /// body or the arguments left to right.
     pub(crate) fn normalize(&mut self, term: &Term) -> Result<Term, EvaluationError> {
+        self.normalize_at(term, 0)
+    }
+
+    fn normalize_at(&mut self, term: &Term, depth: usize) -> Result<Term, EvaluationError> {
+        self.check_depth(depth)?;
+        self.check_depth(term.depth())?;
         if term.nf() {
             return Ok(term.clone());
         }
@@ -195,18 +255,18 @@ impl Machine {
             self.stats.memo_hits += 1;
             return Ok(normal);
         }
-        let (head, mut stack) = self.head_reduce(term.clone(), Vec::new())?;
+        let (head, mut stack) = self.head_reduce(term.clone(), Vec::new(), depth)?;
         let normal = if let Kind::Abs(body) = head.kind() {
-            Term::abs(self.normalize(body)?)
+            Term::abs(self.normalize_at(body, depth + 1)?)
         } else {
             let mut args = Vec::with_capacity(stack.len());
             while let Some(arg) = stack.pop() {
-                args.push(self.normalize(&arg)?);
+                args.push(self.normalize_at(&arg, depth + 1)?);
             }
             Term::app(head, args)
         };
         if memoize {
-            remember(&mut self.normal_memo, term, &normal);
+            remember(&mut self.normal_memo, self.memo_limit, term, &normal);
         }
         Ok(normal)
     }
@@ -220,10 +280,11 @@ impl Machine {
         &mut self,
         mut head: Term,
         mut stack: Vec<Term>,
+        depth: usize,
     ) -> Result<(Term, Vec<Term>), EvaluationError> {
         loop {
             if !stack.is_empty()
-                && let Some(result) = self.try_jet(&head, &mut stack)?
+                && let Some(result) = self.try_jet(&head, &mut stack, depth)?
             {
                 head = result;
                 continue;
@@ -233,7 +294,7 @@ impl Machine {
                     // Normal order would reduce this spine to weak head normal
                     // form right now anyway, so doing it once for all copies
                     // never evaluates anything normal order would not.
-                    let whnf = self.shared_whnf(&head)?;
+                    let whnf = self.shared_whnf(&head, depth + 1)?;
                     if let Kind::App(inner, args) = whnf.kind() {
                         stack.extend(args.iter().rev().cloned());
                         inner.clone()
@@ -251,16 +312,23 @@ impl Machine {
                     };
                     self.charge(1)?;
                     self.stats.beta_steps += 1;
-                    subst(body, &arg, 0)
+                    let next = subst(body, &arg, 0);
+                    self.check_depth(next.depth())?;
+                    next
                 }
-                Kind::Num(n) if !stack.is_empty() => self.unfold(*n, &mut stack)?,
+                Kind::Num(n) if !stack.is_empty() => {
+                    let next = self.unfold(*n, &mut stack)?;
+                    self.check_depth(next.depth())?;
+                    next
+                }
                 Kind::Var(_) | Kind::Free(_) | Kind::Num(_) => return Ok((head, stack)),
             };
             head = next;
         }
     }
 
-    fn shared_whnf(&mut self, term: &Term) -> Result<Term, EvaluationError> {
+    fn shared_whnf(&mut self, term: &Term, depth: usize) -> Result<Term, EvaluationError> {
+        self.check_depth(depth)?;
         if let Some(whnf) = recall(&self.head_memo, term) {
             self.stats.memo_hits += 1;
             return Ok(whnf);
@@ -269,20 +337,26 @@ impl Machine {
             return Ok(term.clone());
         };
         let stack = args.iter().rev().cloned().collect();
-        let (head, stack) = self.head_reduce(inner.clone(), stack)?;
+        let (head, stack) = self.head_reduce(inner.clone(), stack, depth)?;
         let whnf = Term::app(head, stack.into_iter().rev().collect());
-        remember(&mut self.head_memo, term, &whnf);
+        remember(&mut self.head_memo, self.memo_limit, term, &whnf);
         Ok(whnf)
     }
 
     /// Applies a compact numeral to the arguments on the stack. This performs
     /// the same one or two beta steps as the expanded `\f x. f (... x)` form.
     fn unfold(&mut self, n: u64, stack: &mut Vec<Term>) -> Result<Term, EvaluationError> {
-        // Expansion allocates `n` nodes; bound it by the step budget so a huge
-        // numeral used structurally fails cleanly instead of exhausting memory.
+        // Expansion allocates `n` nodes; bound it by the step budget (and depth
+        // limit when configured) so a huge numeral fails cleanly instead of
+        // exhausting memory or stack.
         let size = usize::try_from(n).unwrap_or(usize::MAX);
         if size > self.max_steps.saturating_sub(self.steps) {
             return Err(EvaluationError::ReductionLimitExceeded(self.max_steps));
+        }
+        if let Some(limit) = self.max_depth
+            && size > limit
+        {
+            return Err(EvaluationError::DepthLimitExceeded(limit));
         }
         let Some(f) = stack.pop() else {
             return Ok(Term::num(n));
@@ -306,6 +380,7 @@ impl Machine {
         &mut self,
         head: &Term,
         stack: &mut Vec<Term>,
+        depth: usize,
     ) -> Result<Option<Term>, EvaluationError> {
         let Some(jet) = self.jets.as_ref().and_then(|table| table.lookup(head)) else {
             return Ok(None);
@@ -324,7 +399,7 @@ impl Machine {
             // Keeping the normalized argument is sound even when the jet does
             // not fire: it is a reduct of the original, so the final normal
             // form is unchanged and the work is not repeated later.
-            let arg = self.normalize(arg)?;
+            let arg = self.normalize_at(arg, depth + 1)?;
             let Some(n) = arg.as_num() else {
                 stack[slot] = arg;
                 return Ok(None);
@@ -462,5 +537,42 @@ mod tests {
     fn dangling_indices_become_names() {
         let expr = app!(abs!(1, 1), 2);
         assert_eq!(evaluate(&expr, 10).unwrap(), Expr::FreeVar("b".into()));
+    }
+
+    #[test]
+    fn wasm_config_runs_moderate_terms() {
+        let wasm_cfg = EvalConfig::wasm();
+        assert_eq!(
+            evaluate_with(&parse("2 2 2").unwrap(), &wasm_cfg)
+                .unwrap()
+                .0,
+            parse("16").unwrap()
+        );
+    }
+
+    #[test]
+    fn wasm_config_bounds_deep_reduction() {
+        let wasm_cfg = EvalConfig::wasm();
+        let deep_pure = parse("2 2 2 2").unwrap();
+        assert_eq!(
+            evaluate_with(&deep_pure, &wasm_cfg).unwrap_err(),
+            EvaluationError::DepthLimitExceeded(WASM_MAX_DEPTH)
+        );
+    }
+
+    #[test]
+    fn wasm_config_bounds_unfolding_and_deep_ast() {
+        let wasm_cfg = EvalConfig::wasm();
+        let term = Term::app(
+            Term::num(1000),
+            vec![Term::free("f".into()), Term::free("x".into())],
+        );
+        let err = Machine::new(&wasm_cfg).normalize(&term).unwrap_err();
+        assert_eq!(err, EvaluationError::DepthLimitExceeded(WASM_MAX_DEPTH));
+
+        let deep_abs = Expr::Abs(300, Box::new(Expr::BoundVar(1)));
+        let redex = Expr::App(vec![Expr::Abs(1, Box::new(Expr::BoundVar(1))), deep_abs]);
+        let err = evaluate_with(&redex, &wasm_cfg).unwrap_err();
+        assert_eq!(err, EvaluationError::DepthLimitExceeded(WASM_MAX_DEPTH));
     }
 }

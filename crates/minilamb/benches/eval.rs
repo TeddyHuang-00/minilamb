@@ -153,25 +153,25 @@ const ENGINES: [Engine; 5] = [
     Engine {
         name: "+sharing",
         config: Some(EvalConfig {
-            max_steps: MAX_STEPS,
             jets: false,
             sharing: true,
+            ..EvalConfig::plain(MAX_STEPS)
         }),
     },
     Engine {
         name: "+jets",
         config: Some(EvalConfig {
-            max_steps: MAX_STEPS,
             jets: true,
             sharing: false,
+            ..EvalConfig::plain(MAX_STEPS)
         }),
     },
     Engine {
         name: "+jets+sharing",
         config: Some(EvalConfig {
-            max_steps: MAX_STEPS,
             jets: true,
             sharing: true,
+            ..EvalConfig::plain(MAX_STEPS)
         }),
     },
 ];

@@ -5,16 +5,22 @@
 //! definition that mentions its own name is recursive and is compiled to
 //! `Y (\name. body)`.
 
-use std::{collections::BTreeMap, fmt::Write};
+use std::{cell::OnceCell, collections::BTreeMap, fmt::Write, rc::Rc};
 
 use thiserror::Error;
 
 use crate::{
     eval::{EvalConfig, EvaluationError, Machine, Stats},
     expr::Expr,
-    parser::{ParseError, Statement, parse_statement, parse_term},
-    print::render,
-    term::{Term, abstract_free},
+    parser::{
+        ParseError, Statement, parse_statement, parse_statement_with, parse_term, parse_term_with,
+    },
+    print::{FormatConfig, render, render_with},
+    term::{AstNode, Term, abstract_free},
+    trace::{
+        NamedBuilder, NamedExpr, Stepper, TraceMode, TraceOptions, TraceOutcome, trace_expr,
+        trace_named,
+    },
 };
 
 /// Source of the standard definitions loaded by [`Session::new`].
@@ -70,10 +76,72 @@ pub enum Reply {
     Quit,
 }
 
+/// Metadata for one defined symbol in a [`Session`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionInfo {
+    pub name: String,
+    pub source: String,
+    pub is_prelude: bool,
+    pub is_normal_form: bool,
+}
+
+/// Structured evaluation outcome returned by [`Session::eval_expr`] and
+/// [`Session::execute_structured`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalOutcome {
+    pub output: String,
+    pub numeral: Option<u64>,
+    pub aliases: Vec<String>,
+    pub stats: Stats,
+    pub ast: Option<AstNode>,
+}
+
+/// Structured result of executing a single interpreter statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatementOutcome {
+    Empty,
+    Defined {
+        name: String,
+        source: String,
+        recursive: bool,
+    },
+    Evaluated(EvalOutcome),
+    CommandOutput(String),
+    Quit,
+}
+
+/// One statement result from [`Session::execute_script`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptItem {
+    pub line: usize,
+    pub statement: String,
+    pub outcome: StatementOutcome,
+}
+
 #[derive(Debug, Clone)]
 struct Definition {
     term: Term,
-    source: String,
+    named: Rc<NamedExpr>,
+    source: Rc<str>,
+    is_prelude: bool,
+}
+
+thread_local! {
+    static PRELUDE_DEFS: OnceCell<Rc<BTreeMap<String, Definition>>> = const { OnceCell::new() };
+}
+
+fn prelude_defs() -> Rc<BTreeMap<String, Definition>> {
+    PRELUDE_DEFS.with(|cell| {
+        Rc::clone(cell.get_or_init(|| {
+            let mut map = BTreeMap::new();
+            if let Ok(defs) = load_prelude_definitions(PRELUDE) {
+                for (name, def) in defs {
+                    map.insert(name, def);
+                }
+            }
+            Rc::new(map)
+        }))
+    })
 }
 
 /// An interpreter session.
@@ -88,8 +156,9 @@ struct Definition {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Session {
-    defs: BTreeMap<String, Definition>,
+    defs: Rc<BTreeMap<String, Definition>>,
     config: EvalConfig,
+    format: FormatConfig,
     show_stats: bool,
 }
 
@@ -103,22 +172,21 @@ impl Session {
     /// A session with the [`PRELUDE`] loaded.
     #[must_use]
     pub fn new() -> Self {
-        let mut session = Self::bare();
-        // The prelude is part of the crate and covered by tests.
-        if let Ok(defs) = load_definitions(PRELUDE) {
-            for (name, term, source) in defs {
-                session.defs.insert(name, Definition { term, source });
-            }
+        Self {
+            defs: prelude_defs(),
+            config: EvalConfig::default(),
+            format: FormatConfig::default(),
+            show_stats: false,
         }
-        session
     }
 
     /// A session without any definitions.
     #[must_use]
     pub fn bare() -> Self {
         Self {
-            defs: BTreeMap::new(),
+            defs: Rc::new(BTreeMap::new()),
             config: EvalConfig::default(),
+            format: FormatConfig::default(),
             show_stats: false,
         }
     }
@@ -132,6 +200,15 @@ impl Session {
         &mut self.config
     }
 
+    #[must_use]
+    pub const fn format(&self) -> &FormatConfig {
+        &self.format
+    }
+
+    pub const fn format_mut(&mut self) -> &mut FormatConfig {
+        &mut self.format
+    }
+
     pub const fn set_show_stats(&mut self, show: bool) {
         self.show_stats = show;
     }
@@ -141,27 +218,206 @@ impl Session {
         self.defs.contains_key(name)
     }
 
-    /// Runs one statement: a definition, an expression or a `:command`.
+    /// Resets the session, optionally reloading [`PRELUDE`].
+    pub fn reset(&mut self, with_prelude: bool) {
+        self.defs = if with_prelude {
+            prelude_defs()
+        } else {
+            Rc::new(BTreeMap::new())
+        };
+    }
+
+    /// Lists defined symbols in alphabetical order.
+    #[must_use]
+    pub fn definitions(&self, include_prelude: bool) -> Vec<DefinitionInfo> {
+        self.defs
+            .iter()
+            .filter(|(_, def)| include_prelude || !def.is_prelude)
+            .map(|(name, def)| DefinitionInfo {
+                name: name.clone(),
+                source: def.source.to_string(),
+                is_prelude: def.is_prelude,
+                is_normal_form: def.term.nf(),
+            })
+            .collect()
+    }
+
+    /// Looks up metadata for a single definition.
+    #[must_use]
+    pub fn definition(&self, name: &str) -> Option<DefinitionInfo> {
+        self.defs.get(name).map(|def| DefinitionInfo {
+            name: name.to_owned(),
+            source: def.source.to_string(),
+            is_prelude: def.is_prelude,
+            is_normal_form: def.term.nf(),
+        })
+    }
+
+    /// Exports non-prelude definitions as standalone `.lc` statements.
+    #[must_use]
+    pub fn export_user_definitions(&self) -> String {
+        let mut out = String::new();
+        for (name, def) in self.defs.iter().filter(|(_, d)| !d.is_prelude) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let _ = write!(out, "{name} = {}", render(&def.term));
+        }
+        out
+    }
+
+    /// Defines or overwrites `name = expr_source`, returning whether the
+    /// definition is recursive.
     ///
     /// # Errors
-    /// Parse and evaluation errors, unknown commands and unreadable files.
-    pub fn execute(&mut self, input: &str) -> Result<Reply, SessionError> {
+    /// Returns [`SessionError`] if `name` is invalid or `expr_source` fails to
+    /// parse.
+    pub fn define(&mut self, name: &str, expr_source: &str) -> Result<bool, SessionError> {
+        let mut chars = name.chars();
+        let valid_name = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'');
+        if !valid_name {
+            return Err(SessionError::Command(format!(
+                "invalid definition name '{name}'"
+            )));
+        }
+        let statement = format!("{name} = {expr_source}");
+        match self.execute_structured(&statement)? {
+            StatementOutcome::Defined { recursive, .. } => Ok(recursive),
+            _ => Err(SessionError::Command(format!(
+                "expected definition for '{name}'"
+            ))),
+        }
+    }
+
+    /// Removes a definition, returning `true` if it existed.
+    pub fn undefine(&mut self, name: &str) -> bool {
+        Rc::make_mut(&mut self.defs).remove(name).is_some()
+    }
+
+    /// Evaluates an expression without mutating the session.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] if parsing or evaluation fails.
+    pub fn eval_expr(
+        &self,
+        input: &str,
+        config_override: Option<&EvalConfig>,
+        format: FormatConfig,
+        include_ast: bool,
+    ) -> Result<EvalOutcome, SessionError> {
+        let term = parse_term(input, &|name| self.defs.get(name).map(|d| d.term.clone()))?;
+        let config = config_override.unwrap_or(&self.config);
+        Ok(self.evaluate_term(&term, config, format, include_ast)?.0)
+    }
+
+    /// Executes a single statement and returns a structured
+    /// [`StatementOutcome`].
+    ///
+    /// # Errors
+    /// Parse and evaluation errors, unknown commands, and unreadable files.
+    pub fn execute_structured(&mut self, input: &str) -> Result<StatementOutcome, SessionError> {
         if let Some(command) = input.trim().strip_prefix(':') {
-            return self.command(command);
+            return match self.command(command)? {
+                Reply::Silent => Ok(StatementOutcome::Empty),
+                Reply::Output(text) => Ok(StatementOutcome::CommandOutput(text)),
+                Reply::Quit => Ok(StatementOutcome::Quit),
+            };
         }
         let statement = {
             let defs = &self.defs;
             parse_statement(input, &|name| defs.get(name).map(|d| d.term.clone()))?
         };
         match statement {
-            None => Ok(Reply::Silent),
+            None => Ok(StatementOutcome::Empty),
             Some(Statement::Define(name, body)) => {
-                let term = close_recursion(&name, body);
-                let source = input.trim().to_owned();
-                self.defs.insert(name, Definition { term, source });
-                Ok(Reply::Silent)
+                let named_stmt = {
+                    let defs = &self.defs;
+                    parse_statement_with(
+                        input,
+                        &mut NamedBuilder(&|n| defs.get(n).map(|d| (*d.named).clone())),
+                    )?
+                };
+                let (term, recursive) = close_recursion(&name, body);
+                let named = match named_stmt {
+                    Some(Statement::Define(_, named_body)) => {
+                        NamedExpr::close_recursion(&name, named_body)
+                    }
+                    _ => NamedExpr::Free(name.clone()),
+                };
+                let source: Rc<str> = Rc::from(input.trim());
+                let def = Definition {
+                    term,
+                    named: Rc::new(named),
+                    source: Rc::clone(&source),
+                    is_prelude: false,
+                };
+                Rc::make_mut(&mut self.defs).insert(name.clone(), def);
+                Ok(StatementOutcome::Defined {
+                    name,
+                    source: source.to_string(),
+                    recursive,
+                })
             }
-            Some(Statement::Eval(term)) => self.evaluate(&term).map(Reply::Output),
+            Some(Statement::Eval(term)) => {
+                let (outcome, _) = self.evaluate_term(&term, &self.config, self.format, false)?;
+                Ok(StatementOutcome::Evaluated(outcome))
+            }
+        }
+    }
+
+    /// Executes a multi-statement script from source text in memory.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Script`] on the first failing statement.
+    pub fn execute_script(&mut self, source: &str) -> Result<Vec<ScriptItem>, SessionError> {
+        let mut items = Vec::new();
+        for (line, statement) in statements(source) {
+            let outcome =
+                self.execute_structured(&statement)
+                    .map_err(|error| SessionError::Script {
+                        origin: "<script>".into(),
+                        line,
+                        source: Box::new(error),
+                    })?;
+            let quit = matches!(outcome, StatementOutcome::Quit);
+            items.push(ScriptItem {
+                line,
+                statement,
+                outcome,
+            });
+            if quit {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    /// Runs one statement: a definition, an expression or a `:command`.
+    ///
+    /// # Errors
+    /// Parse and evaluation errors, unknown commands and unreadable files.
+    pub fn execute(&mut self, input: &str) -> Result<Reply, SessionError> {
+        let timer = Timer::start();
+        match self.execute_structured(input)? {
+            StatementOutcome::Empty | StatementOutcome::Defined { .. } => Ok(Reply::Silent),
+            StatementOutcome::CommandOutput(text) => Ok(Reply::Output(text)),
+            StatementOutcome::Quit => Ok(Reply::Quit),
+            StatementOutcome::Evaluated(outcome) => {
+                let elapsed = timer.elapsed();
+                let mut out = outcome.output;
+                if !outcome.aliases.is_empty() {
+                    out.push_str("  -- ");
+                    out.push_str(&outcome.aliases.join(", "));
+                }
+                if self.show_stats {
+                    out.push('\n');
+                    out.push_str(&format_stats(outcome.stats, elapsed));
+                }
+                Ok(Reply::Output(out))
+            }
         }
     }
 
@@ -175,27 +431,107 @@ impl Session {
         Ok(term.to_expr()?)
     }
 
-    fn evaluate(&self, term: &Term) -> Result<String, SessionError> {
-        let timer = Timer::start();
-        let mut machine = Machine::new(&self.config);
-        let result = machine.normalize(term)?;
-        let elapsed = timer.elapsed();
-        let mut out = render(&result);
-        let aliases: Vec<&str> = self
-            .defs
+    /// Parses (and optionally normalizes) `input` into a structured
+    /// [`AstNode`].
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] on parse or evaluation errors.
+    pub fn ast(&self, input: &str, normalize: bool) -> Result<AstNode, SessionError> {
+        let term = parse_term(input, &|name| self.defs.get(name).map(|d| d.term.clone()))?;
+        if normalize {
+            let mut machine = Machine::new(&self.config);
+            let result = machine.normalize(&term)?;
+            Ok(result.to_ast())
+        } else {
+            Ok(term.to_ast())
+        }
+    }
+
+    /// Creates an incremental [`Stepper`] for `input` using the session's
+    /// definitions.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] if `input` fails to parse or cannot expand to
+    /// an `Expr` in [`TraceMode::Canonical`].
+    pub fn create_stepper(&self, input: &str, mode: TraceMode) -> Result<Stepper, SessionError> {
+        match mode {
+            TraceMode::Canonical => Ok(Stepper::canonical(&self.resolve(input)?)),
+            TraceMode::Named => {
+                let named = parse_term_with(
+                    input,
+                    &mut NamedBuilder(&|name| self.defs.get(name).map(|d| (*d.named).clone())),
+                )?;
+                Ok(Stepper::named(&named))
+            }
+        }
+    }
+
+    /// Traces leftmost-outermost normal-order reduction of `input` without
+    /// mutating the session.
+    ///
+    /// # Errors
+    /// Returns [`SessionError`] on parse or tracing errors.
+    pub fn trace(&self, input: &str, options: &TraceOptions) -> Result<TraceOutcome, SessionError> {
+        let mut outcome = match options.mode {
+            TraceMode::Canonical => {
+                let expr = self.resolve(input)?;
+                trace_expr(&expr, options)?
+            }
+            TraceMode::Named => {
+                let named = parse_term_with(
+                    input,
+                    &mut NamedBuilder(&|name| self.defs.get(name).map(|d| (*d.named).clone())),
+                )?;
+                trace_named(&named, options)?
+            }
+        };
+        if outcome.completed {
+            let mut stepper = self.create_stepper(input, options.mode)?;
+            for _ in 0..options.max_steps {
+                if !stepper.advance()? {
+                    break;
+                }
+            }
+            if stepper.is_done()
+                && let Some(term) = stepper.current_term()
+            {
+                outcome.aliases = self.aliases_for(&term);
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn aliases_for(&self, result: &Term) -> Vec<String> {
+        self.defs
             .iter()
-            .filter(|(_, def)| def.term.nf() && def.term == result)
-            .map(|(name, _)| name.as_str())
-            .collect();
-        if !aliases.is_empty() {
-            out.push_str("  -- ");
-            out.push_str(&aliases.join(", "));
-        }
-        if self.show_stats {
-            out.push('\n');
-            out.push_str(&format_stats(machine.stats, elapsed));
-        }
-        Ok(out)
+            .filter(|(_, def)| def.term.nf() && def.term == *result)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    fn evaluate_term(
+        &self,
+        term: &Term,
+        config: &EvalConfig,
+        format: FormatConfig,
+        include_ast: bool,
+    ) -> Result<(EvalOutcome, Term), SessionError> {
+        let mut machine = Machine::new(config);
+        let result = machine.normalize(term)?;
+        let output = render_with(&result, format);
+        let numeral = result.as_num();
+        let aliases = self.aliases_for(&result);
+        let ast = include_ast.then(|| result.to_ast());
+        Ok((
+            EvalOutcome {
+                output,
+                numeral,
+                aliases,
+                stats: machine.stats,
+                ast,
+            },
+            result,
+        ))
     }
 
     fn command(&mut self, command: &str) -> Result<Reply, SessionError> {
@@ -210,7 +546,7 @@ impl Session {
             "show" => self
                 .defs
                 .get(arg)
-                .map(|def| def.source.clone())
+                .map(|def| def.source.to_string())
                 .ok_or_else(|| SessionError::Command(format!("'{arg}' is not defined")))?,
             "load" => return self.load(arg),
             "jets" => toggle("jets", arg, &mut self.config.jets)?,
@@ -233,30 +569,48 @@ impl Session {
         Ok(Reply::Output(output))
     }
 
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(
+            clippy::unused_self,
+            clippy::needless_pass_by_ref_mut,
+            clippy::missing_const_for_fn
+        )
+    )]
     fn load(&mut self, path: &str) -> Result<Reply, SessionError> {
-        let source = std::fs::read_to_string(path).map_err(|e| SessionError::Io {
-            path: path.to_owned(),
-            message: e.to_string(),
-        })?;
-        let mut outputs = Vec::new();
-        for (line, statement) in statements(&source) {
-            match self.execute(&statement) {
-                Ok(Reply::Output(text)) => outputs.push(text),
-                Ok(Reply::Silent | Reply::Quit) => {}
-                Err(error) => {
-                    return Err(SessionError::Script {
-                        origin: path.to_owned(),
-                        line,
-                        source: Box::new(error),
-                    });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = path;
+            Err(SessionError::Command(
+                "':load' is not supported on wasm32; pass script contents directly".into(),
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let source = std::fs::read_to_string(path).map_err(|e| SessionError::Io {
+                path: path.to_owned(),
+                message: e.to_string(),
+            })?;
+            let mut outputs = Vec::new();
+            for (line, statement) in statements(&source) {
+                match self.execute(&statement) {
+                    Ok(Reply::Output(text)) => outputs.push(text),
+                    Ok(Reply::Silent | Reply::Quit) => {}
+                    Err(error) => {
+                        return Err(SessionError::Script {
+                            origin: path.to_owned(),
+                            line,
+                            source: Box::new(error),
+                        });
+                    }
                 }
             }
+            Ok(if outputs.is_empty() {
+                Reply::Silent
+            } else {
+                Reply::Output(outputs.join("\n"))
+            })
         }
-        Ok(if outputs.is_empty() {
-            Reply::Silent
-        } else {
-            Reply::Output(outputs.join("\n"))
-        })
     }
 }
 
@@ -296,6 +650,7 @@ fn format_stats(stats: Stats, elapsed: Option<std::time::Duration>) -> String {
 struct Timer(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
 
 impl Timer {
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::missing_const_for_fn))]
     fn start() -> Self {
         Self(
             #[cfg(not(target_arch = "wasm32"))]
@@ -304,6 +659,10 @@ impl Timer {
     }
 
     #[allow(clippy::unnecessary_wraps)]
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(clippy::unused_self, clippy::missing_const_for_fn)
+    )]
     fn elapsed(&self) -> Option<std::time::Duration> {
         #[cfg(not(target_arch = "wasm32"))]
         return Some(self.0.elapsed());
@@ -322,8 +681,60 @@ fn fixpoint() -> Term {
 }
 
 /// Turns a self-referencing definition into `Y (\name. body)`.
-fn close_recursion(name: &str, body: Term) -> Term {
-    abstract_free(&body, name, 0).map_or(body, |open| Term::app(fixpoint(), vec![Term::abs(open)]))
+fn close_recursion(name: &str, body: Term) -> (Term, bool) {
+    abstract_free(&body, name, 0).map_or((body, false), |open| {
+        (Term::app(fixpoint(), vec![Term::abs(open)]), true)
+    })
+}
+
+fn load_prelude_definitions(source: &str) -> Result<Vec<(String, Definition)>, SessionError> {
+    let mut defs: Vec<(String, Definition)> = Vec::new();
+    for (line, statement) in statements(source) {
+        let lookup = |name: &str| {
+            defs.iter()
+                .rev()
+                .find(|(n, ..)| n == name)
+                .map(|(_, d)| d.term.clone())
+        };
+        let parsed = parse_statement(&statement, &lookup).map_err(|e| SessionError::Script {
+            origin: "prelude".into(),
+            line,
+            source: Box::new(e.into()),
+        })?;
+        if let Some(Statement::Define(name, body)) = parsed {
+            let named_stmt = parse_statement_with(
+                &statement,
+                &mut NamedBuilder(&|n| {
+                    defs.iter()
+                        .rev()
+                        .find(|(k, ..)| k == n)
+                        .map(|(_, d)| (*d.named).clone())
+                }),
+            )
+            .map_err(|e| SessionError::Script {
+                origin: "prelude".into(),
+                line,
+                source: Box::new(e.into()),
+            })?;
+            let (term, _) = close_recursion(&name, body);
+            let named = match named_stmt {
+                Some(Statement::Define(_, named_body)) => {
+                    NamedExpr::close_recursion(&name, named_body)
+                }
+                _ => NamedExpr::Free(name.clone()),
+            };
+            defs.push((
+                name,
+                Definition {
+                    term,
+                    named: Rc::new(named),
+                    source: Rc::from(statement.trim()),
+                    is_prelude: true,
+                },
+            ));
+        }
+    }
+    Ok(defs)
 }
 
 /// Parses a file of definitions, as used for the prelude and jet patterns.
@@ -342,7 +753,7 @@ pub(crate) fn load_definitions(source: &str) -> Result<Vec<(String, Term, String
             source: Box::new(e.into()),
         })?;
         if let Some(Statement::Define(name, body)) = parsed {
-            let term = close_recursion(&name, body);
+            let (term, _) = close_recursion(&name, body);
             defs.push((name, term, statement.trim().to_owned()));
         }
     }
@@ -518,6 +929,7 @@ mod tests {
         assert!(text.contains("1 jet hits"), "{text}");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn load_reports_line_numbers() {
         let dir = std::env::temp_dir().join(format!("minilamb-test-{}", std::process::id()));
@@ -547,5 +959,38 @@ mod tests {
     fn resolve_inlines_definitions() {
         let s = Session::new();
         assert_eq!(s.resolve("I").unwrap(), crate::parse(r"\x. x").unwrap());
+    }
+
+    #[test]
+    fn structured_script_and_trace_modes() {
+        let mut s = Session::new();
+        let items = s.execute_script("sq = \\n. mul n n\nsq 4\n").unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(matches!(
+            &items[0].outcome,
+            StatementOutcome::Defined { name, recursive: false, .. } if name == "sq"
+        ));
+        assert!(matches!(
+            &items[1].outcome,
+            StatementOutcome::Evaluated(out) if out.output == "16" && out.numeral == Some(16)
+        ));
+
+        let traced = s
+            .trace(
+                "(\\x. add x 1) 2",
+                &TraceOptions {
+                    mode: TraceMode::Named,
+                    ..TraceOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(traced.completed);
+        assert_eq!(traced.steps.last().unwrap().output, "3");
+
+        // Verify realistic prelude programs run cleanly under WASM resource
+        // bounds.
+        *s.config_mut() = EvalConfig::wasm();
+        assert_eq!(out(&mut s, "sum (range 0 50)"), "1225");
+        assert_eq!(out(&mut s, "div 1071 21"), "51");
     }
 }

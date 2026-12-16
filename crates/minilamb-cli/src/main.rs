@@ -161,10 +161,9 @@ fn report(error: &SessionError, statement: &str, location: Option<(&str, usize)>
         }
         return;
     };
-    let offset = parse.position();
-    let before: String = statement.chars().take(offset).collect();
-    let line_offset = before.matches('\n').count();
-    let column = before.rsplit('\n').next().map_or(0, |s| s.chars().count());
+    let loc = parse.location(statement);
+    let line_offset = loc.line - 1;
+    let column = loc.column - 1;
     let text = statement.lines().nth(line_offset).unwrap_or("");
     match location {
         Some((origin, line)) => eprintln!("{origin}:{}: error: {parse}", line + line_offset),

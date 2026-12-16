@@ -36,17 +36,30 @@ pub mod eval;
 pub mod expr;
 mod jets;
 pub mod parser;
-mod print;
+pub mod print;
 pub mod reference;
 pub mod session;
 mod term;
+pub mod trace;
 
 use anyhow::Result;
-pub use eval::{EvalConfig, EvaluationError, Stats, evaluate, evaluate_with};
+pub use eval::{
+    DEFAULT_MEMO_LIMIT, EvalConfig, EvaluationError, Stats, WASM_MAX_DEPTH, WASM_MEMO_LIMIT,
+    evaluate, evaluate_with,
+};
 pub use expr::{Expr, IntoExpr};
-pub use parser::{ParseError, parse};
+pub use parser::{MAX_PARSE_DEPTH, ParseError, SourceLocation, parse};
+pub use print::{FormatConfig, LambdaNotation};
 pub use reference::{reduce_once, replace, shift, simplify, substitute};
-pub use session::{PRELUDE, Reply, Session, SessionError};
+pub use session::{
+    DefinitionInfo, EvalOutcome, PRELUDE, Reply, ScriptItem, Session, SessionError,
+    StatementOutcome,
+};
+pub use term::AstNode;
+pub use trace::{
+    NamedExpr, RedexHighlight, Span, Stepper, TraceMode, TraceOptions, TraceOutcome, TraceStep,
+    trace_expr, trace_named,
+};
 
 /// Parse and evaluate a lambda calculus expression.
 ///
