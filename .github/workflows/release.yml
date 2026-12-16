@@ -267,7 +267,7 @@ jobs:
 
           mkdir -p "$PKG_DIR"
           cp "${GITHUB_WORKSPACE}/typst/typst.toml" "$PKG_DIR/"
-          cp "${GITHUB_WORKSPACE}/typst/lib.typ" "$PKG_DIR/"
+          cp "${GITHUB_WORKSPACE}/typst/"*.typ "$PKG_DIR/"
           cp "${GITHUB_WORKSPACE}/typst/README.md" "$PKG_DIR/"
           cp "${GITHUB_WORKSPACE}/typst/LICENSE-MIT" "$PKG_DIR/"
           cp "${GITHUB_WORKSPACE}/typst/LICENSE-Apache" "$PKG_DIR/"
