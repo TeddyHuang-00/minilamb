@@ -49,6 +49,6 @@
   },
   "homepage": "https://github.com/TeddyHuang-00/minilamb#readme",
   "devDependencies": {
-    "typescript": "^5.8.0"
+    "typescript": "^7.0.0"
   }
 }
