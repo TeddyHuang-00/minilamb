@@ -974,7 +974,7 @@ impl Stepper {
     pub fn current_ast(&self) -> AstNode {
         match &self.state {
             StepperState::Canonical(expr) => {
-                Term::from_expr(expr).map_or_else(|_| AstNode::Bound(0), |t| t.to_ast())
+                Term::from_expr(expr).map_or(AstNode::Bound(0), |t| t.to_ast())
             }
             StepperState::Named(expr) => expr.to_ast(),
         }
