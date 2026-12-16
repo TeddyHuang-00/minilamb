@@ -101,6 +101,13 @@ jobs:
             target/wasm32-unknown-unknown/wasm-release/minilamb_typst.wasm -o typst/minilamb_typst.wasm
           typst compile typst/example.typ /tmp/minilamb-example.pdf
 
+      - name: Lint staged Typst package
+        run: |
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp typst/typst.toml typst/lib.typ typst/minilamb.typ typst/README.md typst/LICENSE-MIT typst/LICENSE-Apache typst/minilamb_typst.wasm "$stage/"
+          docker run --rm -v "$stage:/data" ghcr.io/typst/package-check:0.8.0 check .
+
       - name: Build and verify Web WASM and TypeScript package
         run: |
           cargo build -p minilamb-web --target wasm32-unknown-unknown --profile wasm-release
