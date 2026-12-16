@@ -7,8 +7,8 @@
 //!   natively ("jets"); [`EvalConfig::jets`] turns this off.
 //! - [`Session`] is the interpreter behind the `minilamb` binary: named
 //!   definitions, recursion by self-reference, and `:commands`.
-//! - [`reference`] keeps the original step-by-step evaluator on [`Expr`] for
-//!   tracing and as a correctness oracle.
+//! - [`mod@reference`] keeps the original step-by-step evaluator on [`Expr`]
+//!   for tracing and as a correctness oracle.
 //!
 //! # Jets and laziness
 //!

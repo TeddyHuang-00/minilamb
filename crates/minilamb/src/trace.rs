@@ -264,7 +264,7 @@ impl NamedExpr {
 
     /// Converts to a fast-evaluator [`Term`].
     #[must_use]
-    pub fn to_term(&self) -> Term {
+    pub(crate) fn to_term(&self) -> Term {
         match self {
             Self::Bound(k) => Term::var(*k),
             Self::Free(name) => Term::free(name.as_str().into()),
