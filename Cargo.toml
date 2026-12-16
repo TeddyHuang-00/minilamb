@@ -12,8 +12,10 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 anyhow = "1.0"
+js-sys = "0.3"
 minilamb = { path = "crates/minilamb", version = "0.2.0" }
 thiserror = "2.0.12"
+wasm-bindgen = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

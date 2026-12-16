@@ -28,3 +28,9 @@ wasm-typst:
     cargo build -p minilamb-typst --target wasm32-unknown-unknown --profile wasm-release
     wasm-opt -Oz --strip-debug --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals target/wasm32-unknown-unknown/wasm-release/minilamb_typst.wasm -o typst/minilamb_typst.wasm
 
+# Build Web WASM package
+wasm-web:
+    cargo build -p minilamb-web --target wasm32-unknown-unknown --profile wasm-release
+    wasm-bindgen target/wasm32-unknown-unknown/wasm-release/minilamb_web.wasm --target web --out-dir web/pkg
+    wasm-opt -Oz --strip-debug --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals web/pkg/minilamb_web_bg.wasm -o web/pkg/minilamb_web_bg.wasm
+

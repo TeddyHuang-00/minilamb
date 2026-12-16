@@ -1,0 +1,30 @@
+[package]
+name = "minilamb-web"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "WebAssembly (wasm-bindgen) bindings for minilamb"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+js-sys.workspace = true
+minilamb.workspace = true
+wasm-bindgen.workspace = true
+
+[lints.rust]
+unsafe_code = "allow"
+unused_import_braces = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+enum_glob_use = "warn"
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"

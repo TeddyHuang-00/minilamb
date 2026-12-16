@@ -30,5 +30,8 @@ Thumbs.db
 *.md
 !README.md
 !typst/README.md
+!web/README.md
 !docs/wasm-api-design.md
 .cursor/
+web/dist/
+web/node_modules/

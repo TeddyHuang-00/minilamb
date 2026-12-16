@@ -1,0 +1,1 @@
+export function now_ms() { return typeof performance !== 'undefined' ? performance.now() : Date.now(); }

@@ -1,0 +1,54 @@
+{
+  "name": "minilamb",
+  "version": "0.2.0",
+  "description": "Minimal normal-order lambda calculus library and interpreter in WebAssembly",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./wasm": {
+      "types": "./pkg/minilamb_web.d.ts",
+      "import": "./pkg/minilamb_web.js"
+    },
+    "./worker": {
+      "types": "./dist/worker-client.d.ts",
+      "import": "./dist/worker-client.js"
+    },
+    "./worker-host": {
+      "types": "./dist/worker-host.d.ts",
+      "import": "./dist/worker-host.js"
+    }
+  },
+  "files": [
+    "dist",
+    "pkg",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-Apache"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "keywords": [
+    "lambda-calculus",
+    "functional-programming",
+    "interpreter",
+    "wasm",
+    "webassembly"
+  ],
+  "author": "Nan Huang <teddyhuangnan@gmail.com>",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TeddyHuang-00/minilamb.git",
+    "directory": "web"
+  },
+  "homepage": "https://github.com/TeddyHuang-00/minilamb#readme",
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}
