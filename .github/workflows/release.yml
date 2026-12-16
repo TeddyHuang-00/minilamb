@@ -95,20 +95,18 @@ jobs:
 
       - name: Authenticate with crates.io via OIDC
         id: auth
+        continue-on-error: true
         uses: rust-lang/crates-io-auth-action@v1
 
-      - name: Publish minilamb library crate
-        run: cargo publish -p minilamb --locked
+      - name: Publish minilamb crate
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-
-      - name: Publish minilamb-cli crate (optional)
-        if: vars.PUBLISH_CLI == 'true'
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
         run: |
-          sleep 20
-          cargo publish -p minilamb-cli --locked
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::error::Neither CARGO_REGISTRY_TOKEN secret nor crates.io OIDC Trusted Publishing succeeded."
+            exit 1
+          fi
+          cargo publish -p minilamb --locked
 
   publish-npm:
     needs: verify

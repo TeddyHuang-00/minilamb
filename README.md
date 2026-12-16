@@ -24,7 +24,7 @@ Names are `[A-Za-z_][A-Za-z0-9_']*`. A name not bound by a `\` is a free variabl
 ## Interpreter
 
 ```console
-$ cargo install --path .
+$ cargo install minilamb
 $ minilamb
 minilamb 0.2.0 -- :help for syntax and commands
 > fact = \n. if (iszero n) 1 (mul n (fact (pred n)))
@@ -48,7 +48,7 @@ stats: on
 - A definition captures the current meaning of the names it uses, like a chain of `let`s. If it mentions its own name, it is compiled to `Y (\name. body)`.
 - When a result is equal to a definition, the names of those definitions are appended as a comment.
 
-The prelude (`src/prelude.lc`) defines combinators (`I K S B C W Y`), booleans, pairs, Church arithmetic (`succ pred add sub mul pow iszero leq lt eq gt geq min max div mod`) and lists (`nil cons head tail isnil foldr map filter length sum product range`).
+The prelude (`crates/minilamb/src/prelude.lc`) defines combinators (`I K S B C W Y`), booleans, pairs, Church arithmetic (`succ pred add sub mul pow iszero leq lt eq gt geq min max div mod`) and lists (`nil cons head tail isnil foldr map filter length sum product range`).
 
 ## Library
 
@@ -124,9 +124,9 @@ Each layer pays off in a different place:
 
 ```bash
 cargo +nightly fmt   # rustfmt.toml uses nightly-only options
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test           # unit, integration, randomized equivalence, doc tests
-cargo bench          # benchmark table above
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace           # unit, integration, randomized equivalence, doc tests
+cargo bench -p minilamb          # benchmark table above
 ```
 
 ## License
