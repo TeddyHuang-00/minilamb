@@ -1,6 +1,6 @@
 {
   "name": "minilamb",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Minimal normal-order lambda calculus library and interpreter in WebAssembly",
   "type": "module",
   "main": "./dist/index.js",

@@ -10,7 +10,7 @@ A minimal normal-order untyped lambda calculus interpreter for Typst, powered by
 ## Quick Start
 
 ```typst
-#import "@preview/minilamb:0.2.0" as lamb
+#import "@preview/minilamb:0.2.1" as lamb
 
 // Stateless evaluation
 #lamb.eval("add 2 3")                    // "5"
