@@ -153,7 +153,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
 
       - name: Ensure npm >= 11.5.1
         run: |
@@ -168,6 +167,7 @@ jobs:
       - name: Build and verify Web WASM and TypeScript package
         run: |
           cargo build -p minilamb-web --target wasm32-unknown-unknown --profile wasm-release --locked
+          rm -rf web/pkg
           wasm-bindgen target/wasm32-unknown-unknown/wasm-release/minilamb_web.wasm --target web --out-dir web/pkg
           wasm-opt -Oz --strip-debug --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
             web/pkg/minilamb_web_bg.wasm -o web/pkg/minilamb_web_bg.wasm
@@ -187,10 +187,12 @@ jobs:
           fi
 
           if [ -n "${NPM_TOKEN:-}" ]; then
-            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > ~/.npmrc
+            trap 'rm -f ~/.npmrc' EXIT
           else
-            # Clear setup-node's empty _authToken template so npm uses OIDC Trusted Publishing.
+            # Ensure no ambient .npmrc or placeholder token blocks OIDC Trusted Publishing.
             rm -f ~/.npmrc "${RUNNER_TEMP:-/tmp}/.npmrc"
+            unset NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG
           fi
 
           if ! npm publish --provenance --access public; then
@@ -267,7 +269,7 @@ jobs:
 
           mkdir -p "$PKG_DIR"
           cp "${GITHUB_WORKSPACE}/typst/typst.toml" "$PKG_DIR/"
-          cp "${GITHUB_WORKSPACE}/typst/"*.typ "$PKG_DIR/"
+          cp "${GITHUB_WORKSPACE}/typst/lib.typ" "${GITHUB_WORKSPACE}/typst/minilamb.typ" "$PKG_DIR/"
           cp "${GITHUB_WORKSPACE}/typst/README.md" "$PKG_DIR/"
           cp "${GITHUB_WORKSPACE}/typst/LICENSE-MIT" "$PKG_DIR/"
           cp "${GITHUB_WORKSPACE}/typst/LICENSE-Apache" "$PKG_DIR/"
