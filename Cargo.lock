@@ -64,14 +64,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "minilamb-cli"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "minilamb",
-]
-
-[[package]]
 name = "minilamb-typst"
 version = "0.2.0"
 dependencies = [

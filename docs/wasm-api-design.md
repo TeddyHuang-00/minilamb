@@ -15,8 +15,7 @@ Typst's `wasmi` host only allows imports from `"typst_env"` and forbids JS/WASI 
 minilamb/
 ├── Cargo.toml                  # Virtual workspace manifest + shared lints/profiles
 ├── crates/
-│   ├── minilamb/               # Pure-Rust core library (`unsafe_code = "forbid"`)
-│   ├── minilamb-cli/           # Native `minilamb` CLI binary
+│   ├── minilamb/               # Pure-Rust core library + `minilamb` CLI binary (`unsafe_code = "forbid"`)
 │   ├── minilamb-typst/         # `cdylib` Typst plugin (zero-serde CBOR + Typst protocol)
 │   └── minilamb-web/           # `cdylib` + `rlib` Web bindings (`wasm-bindgen` + `js-sys`)
 ├── typst/
