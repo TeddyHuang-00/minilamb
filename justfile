@@ -23,3 +23,8 @@ test: check
 coverage: check
     cargo tarpaulin {{WORKSPACE_FLAGS}} --out Html --output-dir coverage
 
+# Build Typst WASM plugin
+wasm-typst:
+    cargo build -p minilamb-typst --target wasm32-unknown-unknown --profile wasm-release
+    wasm-opt -Oz --strip-debug --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals target/wasm32-unknown-unknown/wasm-release/minilamb_typst.wasm -o typst/minilamb_typst.wasm
+
