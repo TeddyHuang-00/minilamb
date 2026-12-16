@@ -1,0 +1,23 @@
+[package]
+name = "minilamb-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Command-line interpreter for minilamb"
+readme = "../../README.md"
+license.workspace = true
+repository.workspace = true
+keywords = ["lambda-calculus", "functional", "interpreter", "cli"]
+categories = ["command-line-utilities", "mathematics"]
+rust-version.workspace = true
+
+[[bin]]
+name = "minilamb"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+minilamb.workspace = true
+
+[lints]
+workspace = true

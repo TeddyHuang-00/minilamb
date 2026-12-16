@@ -1,7 +1,6 @@
 # Rust
 /target/
 **/*.rs.bk
-Cargo.lock
 
 # IDE
 .vscode/
@@ -21,7 +20,6 @@ Thumbs.db
 
 # Testing
 /target/
-/Cargo.lock
 
 # Logs
 *.log

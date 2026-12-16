@@ -1,0 +1,23 @@
+[package]
+name = "minilamb"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "A minimal lambda calculus library in Rust"
+readme = "../../README.md"
+license.workspace = true
+repository.workspace = true
+keywords = ["lambda-calculus", "functional", "wasm", "interpreter", "evaluator"]
+categories = ["mathematics", "wasm"]
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+
+[[bench]]
+name = "eval"
+harness = false
+
+[lints]
+workspace = true
