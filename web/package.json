@@ -44,7 +44,7 @@
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/TeddyHuang-00/minilamb.git",
+    "url": "git+https://github.com/TeddyHuang-00/minilamb.git",
     "directory": "web"
   },
   "homepage": "https://github.com/TeddyHuang-00/minilamb#readme",

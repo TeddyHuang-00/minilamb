@@ -93,12 +93,26 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Check if minilamb is already published on crates.io
+        id: check_crates
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          if curl -fsS -A "minilamb-release" "https://crates.io/api/v1/crates/minilamb/${VERSION}" >/dev/null 2>&1; then
+            echo "::notice::minilamb ${VERSION} is already published on crates.io; skipping."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Authenticate with crates.io via OIDC
+        if: steps.check_crates.outputs.published != 'true'
         id: auth
         continue-on-error: true
         uses: rust-lang/crates-io-auth-action@v1
 
       - name: Publish minilamb crate
+        if: steps.check_crates.outputs.published != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
         run: |
@@ -165,14 +179,28 @@ jobs:
         working-directory: web
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
+          if npm view "minilamb@${VERSION}" version >/dev/null 2>&1; then
+            echo "::notice::minilamb@${VERSION} is already published on npm; skipping."
+            exit 0
+          fi
+
           if [ -n "${NPM_TOKEN:-}" ]; then
             export NODE_AUTH_TOKEN="$NPM_TOKEN"
-            npm publish --provenance --access public
           else
             # Clear setup-node's empty _authToken template so npm uses OIDC Trusted Publishing.
             rm -f ~/.npmrc "${RUNNER_TEMP:-/tmp}/.npmrc"
-            npm publish --provenance --access public
+          fi
+
+          if ! npm publish --provenance --access public; then
+            # npm can return 409 Conflict during staging while finalizing asynchronously.
+            sleep 5
+            if npm view "minilamb@${VERSION}" version >/dev/null 2>&1; then
+              echo "::notice::npm publish returned non-zero, but minilamb@${VERSION} is present on npm."
+              exit 0
+            fi
+            exit 1
           fi
 
   publish-typst:
@@ -256,12 +284,15 @@ jobs:
           git push -u origin "$BRANCH" --force-with-lease
 
           if ! gh pr list --repo typst/packages --head "${FORK_REPO%%/*}:${BRANCH}" --state open --json number -q '.[0].number' | grep -q .; then
-            gh pr create \
+            if ! gh pr create \
               --repo typst/packages \
               --head "${FORK_REPO%%/*}:${BRANCH}" \
               --base main \
               --title "minilamb:${VERSION}" \
-              --body "Automated release of \`minilamb:${VERSION}\` from ${GITHUB_REPOSITORY}@${{ needs.verify.outputs.tag }}."
+              --body "Automated release of \`minilamb:${VERSION}\` from ${GITHUB_REPOSITORY}@${{ needs.verify.outputs.tag }}."; then
+              echo "::error::Failed to create PR on typst/packages. Ensure TYPST_PACKAGES_TOKEN is a classic PAT with the public_repo scope (fine-grained PATs cannot open cross-repo PRs); branch pushed to https://github.com/${FORK_REPO}/pull/new/${BRANCH}"
+              exit 1
+            fi
           fi
 
   github-release:
