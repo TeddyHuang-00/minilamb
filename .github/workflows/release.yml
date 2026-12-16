@@ -314,8 +314,18 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
         run: |
-          gh release create "${{ needs.verify.outputs.tag }}" \
-            /tmp/release-assets/minilamb_typst.wasm \
-            --generate-notes \
-            --verify-tag
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "::notice::GitHub Release $TAG already exists; updating asset."
+            gh release upload "$TAG" \
+              /tmp/release-assets/minilamb_typst.wasm \
+              --repo "${{ github.repository }}" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              /tmp/release-assets/minilamb_typst.wasm \
+              --repo "${{ github.repository }}" \
+              --generate-notes \
+              --verify-tag
+          fi
