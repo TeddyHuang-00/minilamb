@@ -32,16 +32,84 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Test
-        run: cargo test --all-features
+      - name: Test workspace
+        run: cargo test --workspace --all-features
 
       - name: Test documentation
-        run: cargo test --doc
+        run: cargo test --workspace --doc
 
       - name: Check documentation
-        run: cargo doc --no-deps --document-private-items
+        run: cargo doc --workspace --no-deps --document-private-items
+
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy on wasm32
+        run: cargo clippy -p minilamb-typst -p minilamb-web --target wasm32-unknown-unknown --all-targets -- -D warnings
+
+      - name: Read wasm-bindgen version from Cargo.lock
+        id: versions
+        run: |
+          WBG_VER=$(python3 -c '
+          import tomllib
+          with open("Cargo.lock", "rb") as f:
+              lock = tomllib.load(f)
+          for pkg in lock["package"]:
+              if pkg["name"] == "wasm-bindgen":
+                  print(pkg["version"])
+                  break
+          ')
+          echo "wasm_bindgen=$WBG_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install wasm-bindgen-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ steps.versions.outputs.wasm_bindgen }}
+
+      - name: Install wasm-opt
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-opt
+
+      - name: Setup Typst
+        uses: typst-community/setup-typst@v5
+        with:
+          typst-version: ^0.15.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build and verify Typst WASM plugin
+        run: |
+          cargo build -p minilamb-typst --target wasm32-unknown-unknown --profile wasm-release
+          wasm-opt -Oz --strip-debug --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+            target/wasm32-unknown-unknown/wasm-release/minilamb_typst.wasm -o typst/minilamb_typst.wasm
+          typst compile typst/example.typ /tmp/minilamb-example.pdf
+
+      - name: Build and verify Web WASM and TypeScript package
+        run: |
+          cargo build -p minilamb-web --target wasm32-unknown-unknown --profile wasm-release
+          wasm-bindgen target/wasm32-unknown-unknown/wasm-release/minilamb_web.wasm --target web --out-dir web/pkg
+          wasm-opt -Oz --strip-debug --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+            web/pkg/minilamb_web_bg.wasm -o web/pkg/minilamb_web_bg.wasm
+          npm --prefix web install --ignore-scripts --no-audit --no-fund
+          npm --prefix web run build
+          node web/test/smoke.mjs
 
   security:
     runs-on: ubuntu-latest

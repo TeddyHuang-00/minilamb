@@ -1,0 +1,288 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      wasm_bindgen: ${{ steps.meta.outputs.wasm_bindgen }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate package versions
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          python3 - "$VERSION" <<'PY'
+          import json, sys, tomllib
+
+          expected = sys.argv[1]
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+          ws_ver = cargo["workspace"]["package"]["version"]
+          dep_ver = cargo["workspace"]["dependencies"]["minilamb"]["version"]
+          with open("typst/typst.toml", "rb") as f:
+              typst_ver = tomllib.load(f)["package"]["version"]
+          with open("web/package.json", "r", encoding="utf-8") as f:
+              npm_ver = json.load(f)["version"]
+
+          mismatches = {
+              name: ver
+              for name, ver in [
+                  ("Cargo.toml workspace.package.version", ws_ver),
+                  ("Cargo.toml workspace.dependencies.minilamb.version", dep_ver),
+                  ("typst/typst.toml package.version", typst_ver),
+                  ("web/package.json version", npm_ver),
+              ]
+              if ver != expected
+          }
+          if mismatches:
+              raise SystemExit(f"Version mismatch against {expected}: {mismatches}")
+          print(f"All package versions match {expected}")
+          PY
+
+          WBG_VER=$(python3 -c '
+          import tomllib
+          with open("Cargo.lock", "rb") as f:
+              lock = tomllib.load(f)
+          for pkg in lock["package"]:
+              if pkg["name"] == "wasm-bindgen":
+                  print(pkg["version"])
+                  break
+          ')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "wasm_bindgen=$WBG_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Lint and test workspace
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo test --workspace --all-features --locked
+          cargo test --workspace --doc --locked
+
+  publish-crates:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Authenticate with crates.io via OIDC
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish minilamb library crate
+        run: cargo publish -p minilamb --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+      - name: Publish minilamb-cli crate (optional)
+        if: vars.PUBLISH_CLI == 'true'
+        run: |
+          sleep 20
+          cargo publish -p minilamb-cli --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  publish-npm:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ needs.verify.outputs.wasm_bindgen }}
+
+      - name: Install wasm-opt
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-opt
+
+      - name: Setup Node.js (npm >= 11.5.1 for OIDC Trusted Publishing)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Ensure npm >= 11.5.1
+        run: |
+          NPM_VER=$(npm --version)
+          python3 - "$NPM_VER" <<'PY'
+          import sys
+          ver = tuple(int(x) for x in sys.argv[1].split(".")[:3])
+          if ver < (11, 5, 1):
+              raise SystemExit(f"Need npm >= 11.5.1, found {sys.argv[1]}")
+          PY
+
+      - name: Build and verify Web WASM and TypeScript package
+        run: |
+          cargo build -p minilamb-web --target wasm32-unknown-unknown --profile wasm-release --locked
+          wasm-bindgen target/wasm32-unknown-unknown/wasm-release/minilamb_web.wasm --target web --out-dir web/pkg
+          wasm-opt -Oz --strip-debug --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+            web/pkg/minilamb_web_bg.wasm -o web/pkg/minilamb_web_bg.wasm
+          npm --prefix web install --ignore-scripts --no-audit --no-fund
+          npm --prefix web run build
+          node web/test/smoke.mjs
+
+      - name: Publish to npm
+        working-directory: web
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            npm publish --provenance --access public
+          else
+            # Clear setup-node's empty _authToken template so npm uses OIDC Trusted Publishing.
+            rm -f ~/.npmrc "${RUNNER_TEMP:-/tmp}/.npmrc"
+            npm publish --provenance --access public
+          fi
+
+  publish-typst:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-opt
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-opt
+
+      - name: Setup Typst
+        uses: typst-community/setup-typst@v5
+        with:
+          typst-version: ^0.15.0
+
+      - name: Build and verify Typst plugin
+        run: |
+          cargo build -p minilamb-typst --target wasm32-unknown-unknown --profile wasm-release --locked
+          wasm-opt -Oz --strip-debug --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+            target/wasm32-unknown-unknown/wasm-release/minilamb_typst.wasm -o typst/minilamb_typst.wasm
+          typst compile typst/example.typ /tmp/minilamb-example.pdf
+
+      - name: Upload Typst plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: minilamb-typst-wasm
+          path: typst/minilamb_typst.wasm
+
+      - name: Submit PR to Typst Universe
+        env:
+          GH_TOKEN: ${{ secrets.TYPST_PACKAGES_TOKEN }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          FORK_REPO: ${{ vars.TYPST_PACKAGES_FORK || format('{0}/packages', github.repository_owner) }}
+        run: |
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::notice::TYPST_PACKAGES_TOKEN secret is not set; skipping Typst Universe PR."
+            exit 0
+          fi
+
+          WORK_DIR="/tmp/typst-packages"
+          BRANCH="minilamb-${VERSION}"
+          PKG_DIR="packages/preview/minilamb/${VERSION}"
+
+          git clone --filter=blob:none --no-checkout "https://x-access-token:${GH_TOKEN}@github.com/${FORK_REPO}.git" "$WORK_DIR"
+          cd "$WORK_DIR"
+          git remote add upstream https://github.com/typst/packages.git
+          git fetch --depth=1 upstream main
+          git sparse-checkout init --cone
+          git sparse-checkout set packages/preview/minilamb
+          git checkout -B "$BRANCH" upstream/main
+
+          mkdir -p "$PKG_DIR"
+          cp "${GITHUB_WORKSPACE}/typst/typst.toml" "$PKG_DIR/"
+          cp "${GITHUB_WORKSPACE}/typst/lib.typ" "$PKG_DIR/"
+          cp "${GITHUB_WORKSPACE}/typst/README.md" "$PKG_DIR/"
+          cp "${GITHUB_WORKSPACE}/typst/LICENSE-MIT" "$PKG_DIR/"
+          cp "${GITHUB_WORKSPACE}/typst/LICENSE-Apache" "$PKG_DIR/"
+          cp "${GITHUB_WORKSPACE}/typst/minilamb_typst.wasm" "$PKG_DIR/"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$PKG_DIR"
+          if git diff --cached --quiet; then
+            echo "No changes to submit for minilamb:${VERSION}"
+            exit 0
+          fi
+          git commit -m "minilamb:${VERSION}"
+          git push -u origin "$BRANCH" --force-with-lease
+
+          if ! gh pr list --repo typst/packages --head "${FORK_REPO%%/*}:${BRANCH}" --state open --json number -q '.[0].number' | grep -q .; then
+            gh pr create \
+              --repo typst/packages \
+              --head "${FORK_REPO%%/*}:${BRANCH}" \
+              --base main \
+              --title "minilamb:${VERSION}" \
+              --body "Automated release of \`minilamb:${VERSION}\` from ${GITHUB_REPOSITORY}@${{ needs.verify.outputs.tag }}."
+          fi
+
+  github-release:
+    needs: [verify, publish-crates, publish-npm, publish-typst]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: minilamb-typst-wasm
+          path: /tmp/release-assets
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ needs.verify.outputs.tag }}" \
+            /tmp/release-assets/minilamb_typst.wasm \
+            --generate-notes \
+            --verify-tag
