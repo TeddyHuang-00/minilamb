@@ -11,19 +11,6 @@ keywords = ["lambda-calculus", "functional", "wasm", "interpreter", "evaluator"]
 categories = ["mathematics", "command-line-utilities", "wasm"]
 rust-version.workspace = true
 
-[package.metadata.release]
-pre-release-hook = [
-    "sh",
-    "-c",
-    'cd "$WORKSPACE_ROOT" && if [ "${DRY_RUN:-false}" = "true" ]; then git cliff --unreleased --tag "v{{version}}"; else cargo update --workspace --offline && git cliff -o CHANGELOG.md --tag "v{{version}}" && git add Cargo.lock CHANGELOG.md; fi',
-]
-pre-release-replacements = [
-    { file = "../../typst/typst.toml", search = '^version = "[^"]+"', replace = 'version = "{{version}}"', exactly = 1 },
-    { file = "../../typst/README.md", search = '@preview/minilamb:[0-9]+\.[0-9]+\.[0-9]+', replace = '@preview/minilamb:{{version}}', exactly = 1 },
-    { file = "../../web/package.json", search = '^  "version": "[^"]+"', replace = '  "version": "{{version}}"', exactly = 1 },
-    { file = "../../web/package-lock.json", search = '("name": "minilamb",\s+"version": )"[^"]+"', replace = '${1}"{{version}}"', exactly = 2 },
-]
-
 [[bin]]
 name = "minilamb"
 path = "src/main.rs"
